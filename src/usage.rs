@@ -920,6 +920,17 @@ fn read_codex_session_meta_cwd_and_window(path: &Path) -> Option<(PathBuf, Optio
     reader.read_line(&mut line).ok()?;
     let val: Value = serde_json::from_str(line.trim()).ok()?;
     let payload = val.get("payload").unwrap_or(&val);
+    let is_subagent = payload.get("source").is_some_and(|src| match src {
+        Value::String(s) => s.to_ascii_lowercase().contains("subagent"),
+        Value::Object(map) => map.contains_key("subagent"),
+        _ => false,
+    }) || payload
+        .get("parent_thread_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if is_subagent {
+        return None;
+    }
     let cwd = payload
         .get("cwd")
         .and_then(Value::as_str)
@@ -947,10 +958,15 @@ pub fn collect_codex_context_from_sessions_dir(
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     let mut best: Option<(ContextFileRank, ContextUsage)> = None;
-    for (mtime, path) in files.into_iter().take(32) {
+    let mut scanned_non_subagent = 0usize;
+    for (mtime, path) in files.into_iter().take(128) {
         let Some((sess_cwd, meta_window)) = read_codex_session_meta_cwd_and_window(&path) else {
             continue;
         };
+        scanned_non_subagent += 1;
+        if scanned_non_subagent > 64 {
+            break;
+        }
         if sess_cwd != target_cwd {
             continue;
         }
@@ -1089,8 +1105,9 @@ if cwd_arg.strip():
         msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(session_message)").fetchall()}
         if {"id", "directory"}.issubset(sess_cols) and {"session_id", "type", "time_created", "data"}.issubset(msg_cols):
             order_col = "time_updated" if "time_updated" in sess_cols else ("time_created" if "time_created" in sess_cols else "id")
+            where_clause = "WHERE (parent_id IS NULL OR parent_id = '')" if "parent_id" in sess_cols else ""
             sess_ids = [
-                sid for sid, d in conn.execute(f"SELECT id, directory FROM session ORDER BY {order_col} DESC").fetchall()
+                sid for sid, d in conn.execute(f"SELECT id, directory FROM session {where_clause} ORDER BY {order_col} DESC").fetchall()
                 if isinstance(d, str) and d.strip() and os.path.realpath(d.strip()) == norm_cwd
             ]
             for sid in sess_ids[:8]:
@@ -1265,6 +1282,19 @@ fn parse_claude_file_records(
     )
 }
 
+fn is_claude_subagent_transcript_path(path: &Path) -> bool {
+    if path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("subagents"))
+    }) {
+        return true;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("agent-"))
+}
+
 fn read_claude_head_cwd(path: &Path) -> Option<PathBuf> {
     let file = File::open(path).ok()?;
     let mut reader = BufReader::new(file.take(64 * 1024));
@@ -1307,6 +1337,17 @@ fn parse_claude_file_tail_context(
         let Ok(obj) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        let is_sidechain = obj
+            .get("isSidechain")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || obj
+                .get("agentId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+        if is_sidechain {
+            continue;
+        }
         let line_cwd = obj
             .get("cwd")
             .and_then(Value::as_str)
@@ -1504,6 +1545,7 @@ pub fn collect_claude_context_from_dir(
     let min_mtime = UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(7 * 86_400));
     let mut files = Vec::new();
     collect_recursive_files(projects_dir, "jsonl", Some(min_mtime), &mut files);
+    files.retain(|(_, path)| !is_claude_subagent_transcript_path(path));
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     let mut best: Option<(ContextFileRank, ContextUsage)> = None;
@@ -3296,6 +3338,120 @@ conn.commit()
         let settled_hint = extract_agy_session_hint(&mk_info("done", 3, idle_ended_secs * 1000));
         let resolved_settled = resolve_antigravity_session_with_root(&agy_root, &settled_hint);
         assert_eq!(resolved_settled.root_id.as_deref(), Some("conv_idle"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn excludes_subagent_and_sidechain_transcripts_from_claude_and_codex_context() {
+        use std::io::Write;
+
+        let now_secs = now_unix_secs().max(40 * 86_400);
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hct_test_subagent_filter_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let proj = tmp_dir.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        // 1. Claude: parent transcript vs 3 newer subagent/sidechain transcripts in the same cwd
+        let claude_dir = tmp_dir.join("claude_projects/proj_slug");
+        fs::create_dir_all(claude_dir.join("parent-uuid/subagents")).unwrap();
+        fs::write(
+            claude_dir.join("parent-uuid.jsonl"),
+            format!(
+                "{{\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":false,\"message\":{{\"usage\":{{\"input_tokens\":4000,\"cache_read_input_tokens\":150000}}}}}}\n",
+                proj.to_string_lossy(),
+                now_secs - 20
+            ),
+        )
+        .unwrap();
+        // Flat agent-*.jsonl subagent
+        fs::write(
+            claude_dir.join("agent-sub1.jsonl"),
+            format!(
+                "{{\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":true,\"agentId\":\"sub1\",\"message\":{{\"usage\":{{\"input_tokens\":2000,\"cache_read_input_tokens\":10000}}}}}}\n",
+                proj.to_string_lossy(),
+                now_secs - 2
+            ),
+        )
+        .unwrap();
+        // Nested subagents/ directory file (even if isSidechain flag is omitted)
+        fs::write(
+            claude_dir.join("parent-uuid/subagents/agent-sub2.jsonl"),
+            format!(
+                "{{\"cwd\":{:?},\"timestamp\":{},\"message\":{{\"usage\":{{\"input_tokens\":8000}}}}}}\n",
+                proj.to_string_lossy(),
+                now_secs - 1
+            ),
+        )
+        .unwrap();
+        // Non-`agent-` filename marked with `isSidechain: true`
+        fs::write(
+            claude_dir.join("sidechain.jsonl"),
+            format!(
+                "{{\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":true,\"message\":{{\"usage\":{{\"input_tokens\":9000}}}}}}\n",
+                proj.to_string_lossy(),
+                now_secs
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            collect_claude_context_from_dir(
+                tmp_dir.join("claude_projects").as_path(),
+                &proj.to_string_lossy(),
+                None,
+                now_secs,
+            ),
+            Some(ContextUsage {
+                tokens: 154_000,
+                window: None,
+            })
+        );
+
+        // 2. Codex: parent session vs newer subagent thread_spawn session in same cwd
+        let codex_dir = tmp_dir.join("codex_sessions");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let mut f_main = File::create(codex_dir.join("main.jsonl")).unwrap();
+        writeln!(
+            f_main,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{:?},\"source\":\"cli\"}}}}",
+            proj.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            f_main,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":475000,\"last_token_usage\":{{\"input_tokens\":22431}}}}}}}}",
+            now_secs - 20
+        )
+        .unwrap();
+
+        let mut f_sub = File::create(codex_dir.join("sub.jsonl")).unwrap();
+        writeln!(
+            f_sub,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{:?},\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"depth\":1,\"parent_thread_id\":\"p1\"}}}}}}}}}}",
+            proj.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            f_sub,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":475000,\"last_token_usage\":{{\"input_tokens\":9000}}}}}}}}",
+            now_secs - 1
+        )
+        .unwrap();
+
+        assert_eq!(
+            collect_codex_context_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                now_secs,
+            ),
+            Some(ContextUsage {
+                tokens: 22_431,
+                window: Some(475_000),
+            })
+        );
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
