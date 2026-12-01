@@ -86,9 +86,11 @@ pub struct AgentQuota {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct AgySessionHint {
     pub conversation_id: Option<String>,
+    pub pinned_session_id: Option<String>,
     pub cwd: Option<String>,
     pub title: Option<String>,
     pub status_secs: Option<u64>,
+    pub working_since_secs: Option<u64>,
     pub is_working: bool,
 }
 
@@ -98,6 +100,7 @@ type CacheKey = (AgentKind, Option<String>);
 struct PinnedSession {
     session_id: String,
     cwd: Option<PathBuf>,
+    fg_argv: Vec<String>,
     last_turn: u64,
 }
 
@@ -108,7 +111,10 @@ struct QuotaRequest {
     agy_hint: Option<AgySessionHint>,
     generation: u64,
     cwd_path: Option<PathBuf>,
+    fg_argv: Vec<String>,
     turn: u64,
+    was_settled: bool,
+    had_explicit_id: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,6 +143,53 @@ struct TrackerState {
     in_flight: HashSet<CacheKey>,
     generations: HashMap<CacheKey, u64>,
     pinned_sessions: HashMap<CacheKey, PinnedSession>,
+}
+
+fn effective_terminal_cwd(info: &TerminalInfo) -> Option<&str> {
+    info.fg_cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let c = info.cwd.trim();
+            (!c.is_empty()).then_some(c)
+        })
+}
+
+fn sync_terminal_pin_locked(guard: &mut TrackerState, addr: &str, info: Option<&TerminalInfo>) {
+    let cur_kind = info.and_then(detect_agent_from_terminal);
+    let is_exited = info.is_some_and(|i| {
+        i.state.eq_ignore_ascii_case("exited") || i.state.eq_ignore_ascii_case("dead")
+    });
+    let cur_cwd = info
+        .and_then(effective_terminal_cwd)
+        .map(canonicalize_or_normalize_path);
+
+    let stale_keys: Vec<CacheKey> = guard
+        .pinned_sessions
+        .iter()
+        .filter_map(|(key, pinned)| {
+            if key.1.as_deref() != Some(addr) {
+                return None;
+            }
+            let invalid = info.is_none()
+                || is_exited
+                || cur_kind != Some(key.0)
+                || pinned.cwd != cur_cwd
+                || info.is_some_and(|i| i.turn < pinned.last_turn || i.fg_argv != pinned.fg_argv);
+            invalid.then(|| key.clone())
+        })
+        .collect();
+
+    for key in stale_keys {
+        guard.pinned_sessions.remove(&key);
+        let next_gen = guard.generations.get(&key).copied().unwrap_or(0) + 1;
+        guard.generations.insert(key.clone(), next_gen);
+        if let Some(entry) = guard.cache.get_mut(&key) {
+            entry.ttl = Duration::ZERO;
+            entry.quota.context = None;
+        }
+    }
 }
 
 pub struct UsageTracker {
@@ -223,24 +276,29 @@ impl UsageTracker {
                             } else {
                                 normal_ttl
                             };
-                            if !invalidated_midflight {
+                            if !invalidated_midflight && !req.had_explicit_id {
                                 if let Some(sid) = resolved_session_id {
-                                    let should_pin = guard
-                                        .pinned_sessions
-                                        .get(&req.cache_key)
-                                        .is_none_or(|prev| {
-                                            prev.cwd == req.cwd_path && req.turn >= prev.last_turn
-                                        });
+                                    let should_pin = req.was_settled
+                                        || guard.pinned_sessions.get(&req.cache_key).is_none_or(
+                                            |prev| {
+                                                prev.cwd == req.cwd_path
+                                                    && prev.fg_argv == req.fg_argv
+                                                    && req.turn >= prev.last_turn
+                                            },
+                                        );
                                     if should_pin {
                                         guard.pinned_sessions.insert(
                                             req.cache_key.clone(),
                                             PinnedSession {
                                                 session_id: sid,
                                                 cwd: req.cwd_path.clone(),
+                                                fg_argv: req.fg_argv.clone(),
                                                 last_turn: req.turn,
                                             },
                                         );
                                     }
+                                } else if req.was_settled {
+                                    guard.pinned_sessions.remove(&req.cache_key);
                                 }
                             }
                             CacheEntry {
@@ -342,31 +400,54 @@ impl UsageTracker {
         }
     }
 
+    /// Drops pinned session associations when terminals exit, change agent identity/command,
+    /// change working directory, or reset turn counters, including for unfocused terminals.
+    pub fn observe_world(&self, world: &World) {
+        let mut guard = self.state.lock().unwrap();
+        if guard.pinned_sessions.is_empty() {
+            return;
+        }
+        let addrs: Vec<String> = guard
+            .pinned_sessions
+            .keys()
+            .filter_map(|k| k.1.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for addr in addrs {
+            sync_terminal_pin_locked(&mut guard, &addr, world.terminals.get(&addr));
+        }
+    }
+
     pub fn focused_quota(&self, world: &World) -> Option<AgentQuota> {
         let addr = world.active_terminal_address_ref()?;
-        let info = world.terminals.get(addr)?;
-        let kind = detect_agent_from_terminal(info)?;
+        let Some(info) = world.terminals.get(addr) else {
+            let mut guard = self.state.lock().unwrap();
+            sync_terminal_pin_locked(&mut guard, addr, None);
+            return None;
+        };
+        let Some(kind) = detect_agent_from_terminal(info) else {
+            let mut guard = self.state.lock().unwrap();
+            sync_terminal_pin_locked(&mut guard, addr, Some(info));
+            return None;
+        };
         let cache_key = (kind, Some(info.address.clone()));
         let mut agy_hint = extract_session_hint(kind, info);
         let cwd_path = agy_hint.cwd.as_deref().map(canonicalize_or_normalize_path);
+        let had_explicit_id = agy_hint.conversation_id.is_some();
+        let was_settled = agy_hint.status_secs.is_some();
 
         let mut enqueue = false;
         let mut generation = 0u64;
         let cached = {
             let mut guard = self.state.lock().unwrap();
-            let pin_stale = guard
-                .pinned_sessions
-                .get(&cache_key)
-                .is_some_and(|p| p.cwd != cwd_path || info.turn < p.last_turn);
-            if pin_stale {
-                guard.pinned_sessions.remove(&cache_key);
-                if let Some(entry) = guard.cache.get_mut(&cache_key) {
-                    entry.ttl = Duration::ZERO;
-                    entry.quota.context = None;
-                }
-            } else if agy_hint.conversation_id.is_none() {
+            sync_terminal_pin_locked(&mut guard, addr, Some(info));
+            if agy_hint.conversation_id.is_none()
+                && agy_hint.is_working
+                && agy_hint.status_secs.is_none()
+            {
                 if let Some(pinned) = guard.pinned_sessions.get(&cache_key) {
-                    agy_hint.conversation_id = Some(pinned.session_id.clone());
+                    agy_hint.pinned_session_id = Some(pinned.session_id.clone());
                 }
             }
             let (entry_opt, expired) = match guard.cache.get(&cache_key) {
@@ -391,7 +472,10 @@ impl UsageTracker {
                 agy_hint: Some(agy_hint),
                 generation,
                 cwd_path,
+                fg_argv: info.fg_argv.clone(),
                 turn: info.turn,
+                was_settled,
+                had_explicit_id,
             };
             if self.req_tx.try_send(req).is_err() {
                 let mut guard = self.state.lock().unwrap();
@@ -468,16 +552,7 @@ fn extract_session_id_from_argv(kind: AgentKind, argv: &[String]) -> Option<Stri
 
 fn extract_session_hint(kind: AgentKind, info: &TerminalInfo) -> AgySessionHint {
     let conversation_id = extract_session_id_from_argv(kind, &info.fg_argv);
-    let cwd = info
-        .fg_cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let c = info.cwd.trim();
-            (!c.is_empty()).then_some(c)
-        })
-        .map(String::from);
+    let cwd = effective_terminal_cwd(info).map(String::from);
     let title = {
         let t = info.title.trim();
         (!t.is_empty()).then(|| t.to_string())
@@ -486,15 +561,17 @@ fn extract_session_hint(kind: AgentKind, info: &TerminalInfo) -> AgySessionHint 
         info.agent_state(),
         AgentState::Working | AgentState::Blocked
     );
+    let raw_status_secs = info.status_ms.map(|ms| ms / 1000).filter(|&s| s > 0);
     let settled = !is_working && info.turn > 0;
-    let status_secs = settled
-        .then(|| info.status_ms.map(|ms| ms / 1000).filter(|&s| s > 0))
-        .flatten();
+    let status_secs = settled.then_some(raw_status_secs).flatten();
+    let working_since_secs = is_working.then_some(raw_status_secs).flatten();
     AgySessionHint {
         conversation_id,
+        pinned_session_id: None,
         cwd,
         title,
         status_secs,
+        working_since_secs,
         is_working,
     }
 }
@@ -515,14 +592,28 @@ pub fn detect_focused_agent(world: &World) -> Option<AgentKind> {
 }
 
 pub fn detect_agent_from_terminal(info: &TerminalInfo) -> Option<AgentKind> {
-    for candidate in [
-        info.status_app.as_deref(),
-        info.fg_name.as_deref(),
-        info.name.as_deref(),
-        Some(info.title.as_str()),
-    ]
-    .into_iter()
-    .flatten()
+    if let Some(kind) = info.status_app.as_deref().and_then(detect_agent_from_str) {
+        return Some(kind);
+    }
+    if let Some(kind) = info.fg_name.as_deref().and_then(detect_agent_from_str) {
+        return Some(kind);
+    }
+    let has_live_fg = info
+        .fg_name
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || info.fg_argv.iter().any(|s| !s.trim().is_empty());
+    if has_live_fg && !info.is_agent() {
+        return None;
+    }
+    for arg in info.fg_argv.iter().take(2) {
+        if let Some(kind) = detect_agent_from_str(arg) {
+            return Some(kind);
+        }
+    }
+    for candidate in [info.name.as_deref(), Some(info.title.as_str())]
+        .into_iter()
+        .flatten()
     {
         if let Some(kind) = detect_agent_from_str(candidate) {
             return Some(kind);
@@ -864,6 +955,40 @@ fn canonicalize_or_normalize_path(p: &str) -> PathBuf {
 
 const SETTLED_CONTEXT_MATCH_MAX_DIFF_SECS: u64 = 180;
 const SETTLED_CONTEXT_AMBIGUITY_MARGIN_SECS: u64 = 30;
+const WORKING_PIN_MAX_SKEW_SECS: u64 = 5;
+
+enum ContextResolutionMode<'a> {
+    Explicit(&'a str),
+    Settled(u64),
+    WorkingPin {
+        session_id: &'a str,
+        working_since_secs: u64,
+    },
+}
+
+fn resolve_context_mode<'a>(
+    explicit_session_id: Option<&'a str>,
+    pinned_session_id: Option<&'a str>,
+    status_secs: Option<u64>,
+    working_since_secs: Option<u64>,
+) -> Option<ContextResolutionMode<'a>> {
+    if let Some(sid) = explicit_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(ContextResolutionMode::Explicit(sid));
+    }
+    if let Some(target) = status_secs {
+        return Some(ContextResolutionMode::Settled(target));
+    }
+    if let (Some(pid), Some(work_start)) = (
+        pinned_session_id.map(str::trim).filter(|s| !s.is_empty()),
+        working_since_secs,
+    ) {
+        return Some(ContextResolutionMode::WorkingPin {
+            session_id: pid,
+            working_since_secs: work_start,
+        });
+    }
+    None
+}
 
 struct SettledContextCandidate {
     diff: u64,
@@ -1162,15 +1287,21 @@ fn read_codex_latest_token_count_in_tail(
 fn collect_codex_context_and_session_from_sessions_dir(
     sessions_dir: &Path,
     cwd: &str,
-    session_id: Option<&str>,
+    explicit_session_id: Option<&str>,
+    pinned_session_id: Option<&str>,
     status_secs: Option<u64>,
+    working_since_secs: Option<u64>,
     now_secs: u64,
 ) -> (Option<ContextUsage>, Option<String>) {
-    let explicit_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
-    if !sessions_dir.is_dir()
-        || cwd.trim().is_empty()
-        || (explicit_sid.is_none() && status_secs.is_none())
-    {
+    let Some(mode) = resolve_context_mode(
+        explicit_session_id,
+        pinned_session_id,
+        status_secs,
+        working_since_secs,
+    ) else {
+        return (None, None);
+    };
+    if !sessions_dir.is_dir() || cwd.trim().is_empty() {
         return (None, None);
     }
     let target_cwd = canonicalize_or_normalize_path(cwd);
@@ -1179,25 +1310,29 @@ fn collect_codex_context_and_session_from_sessions_dir(
     collect_recursive_files(sessions_dir, "jsonl", Some(min_mtime), &mut files);
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    let mut explicit_best: Option<(u64, SystemTime, ContextUsage, Option<String>)> = None;
+    let mut direct_best: Option<(u64, SystemTime, ContextUsage, Option<String>)> = None;
     let mut settled_candidates = Vec::new();
-    let mut scanned_non_subagent = 0usize;
+    let mut scanned_cwd_matches = 0usize;
 
-    for (mtime, path) in files.into_iter().take(128) {
+    for (mtime, path) in files.into_iter().take(256) {
         let Some(meta) = read_codex_session_meta(&path) else {
             continue;
         };
-        scanned_non_subagent += 1;
-        if scanned_non_subagent > 64 {
-            break;
-        }
         if meta.cwd != target_cwd {
             continue;
         }
-        if let Some(target_sid) = explicit_sid {
-            if meta.session_id.as_deref() != Some(target_sid) {
+        scanned_cwd_matches += 1;
+        if scanned_cwd_matches > 64 {
+            break;
+        }
+        match mode {
+            ContextResolutionMode::Explicit(sid)
+            | ContextResolutionMode::WorkingPin {
+                session_id: sid, ..
+            } if meta.session_id.as_deref() != Some(sid) => {
                 continue;
             }
+            _ => {}
         }
         let mtime_secs = mtime
             .duration_since(UNIX_EPOCH)
@@ -1208,34 +1343,51 @@ fn collect_codex_context_and_session_from_sessions_dir(
         else {
             continue;
         };
-        if explicit_sid.is_some() {
-            if explicit_best
-                .as_ref()
-                .is_none_or(|(prev_ts, prev_m, _, _)| (eff_ts, mtime) > (*prev_ts, *prev_m))
-            {
-                explicit_best = Some((eff_ts, mtime, ctx, meta.session_id));
+        match mode {
+            ContextResolutionMode::Explicit(_) => {
+                if direct_best
+                    .as_ref()
+                    .is_none_or(|(prev_ts, prev_m, _, _)| (eff_ts, mtime) > (*prev_ts, *prev_m))
+                {
+                    direct_best = Some((eff_ts, mtime, ctx, meta.session_id));
+                }
             }
-        } else if let Some(target) = status_secs {
-            let diff = eff_ts.abs_diff(target);
-            if diff <= SETTLED_CONTEXT_MATCH_MAX_DIFF_SECS {
-                settled_candidates.push(SettledContextCandidate {
-                    diff,
-                    eff_ts,
-                    mtime,
-                    context: ctx,
-                    session_id: meta.session_id,
-                });
+            ContextResolutionMode::WorkingPin {
+                working_since_secs: work_start,
+                ..
+            } => {
+                if eff_ts >= work_start.saturating_sub(WORKING_PIN_MAX_SKEW_SECS)
+                    && direct_best
+                        .as_ref()
+                        .is_none_or(|(prev_ts, prev_m, _, _)| (eff_ts, mtime) > (*prev_ts, *prev_m))
+                {
+                    direct_best = Some((eff_ts, mtime, ctx, meta.session_id));
+                }
+            }
+            ContextResolutionMode::Settled(target) => {
+                let diff = eff_ts.abs_diff(target);
+                if diff <= SETTLED_CONTEXT_MATCH_MAX_DIFF_SECS {
+                    settled_candidates.push(SettledContextCandidate {
+                        diff,
+                        eff_ts,
+                        mtime,
+                        context: ctx,
+                        session_id: meta.session_id,
+                    });
+                }
             }
         }
     }
 
-    if explicit_sid.is_some() {
-        return match explicit_best {
-            Some((_, _, ctx, sid)) => (Some(ctx), sid),
-            None => (None, None),
-        };
+    match mode {
+        ContextResolutionMode::Explicit(_) | ContextResolutionMode::WorkingPin { .. } => {
+            match direct_best {
+                Some((_, _, ctx, sid)) => (Some(ctx), sid),
+                None => (None, None),
+            }
+        }
+        ContextResolutionMode::Settled(_) => select_unambiguous_settled_context(settled_candidates),
     }
-    select_unambiguous_settled_context(settled_candidates)
 }
 
 #[cfg(test)]
@@ -1249,7 +1401,9 @@ pub fn collect_codex_context_from_sessions_dir(
         sessions_dir,
         cwd,
         None,
+        None,
         status_secs,
+        None,
         now_secs,
     )
     .0
@@ -1271,7 +1425,9 @@ fn collect_codex_metrics_and_context(
                 &sessions_dir,
                 cwd,
                 hint.and_then(|h| h.conversation_id.as_deref()),
+                hint.and_then(|h| h.pinned_session_id.as_deref()),
                 hint.and_then(|h| h.status_secs),
+                hint.and_then(|h| h.working_since_secs),
                 now_secs,
             )
         })
@@ -1324,6 +1480,8 @@ db_path = sys.argv[1]
 cwd_arg = sys.argv[2] if len(sys.argv) > 2 else ""
 session_id_arg = sys.argv[3] if len(sys.argv) > 3 else ""
 status_secs_arg = sys.argv[4] if len(sys.argv) > 4 else ""
+pinned_id_arg = sys.argv[5] if len(sys.argv) > 5 else ""
+working_since_secs_arg = sys.argv[6] if len(sys.argv) > 6 else ""
 now_ms = int(time.time() * 1000)
 now_dt = datetime.datetime.now()
 midnight_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1355,12 +1513,19 @@ for ts, raw in rows:
 context_tokens = None
 resolved_sid = None
 explicit_sid = session_id_arg.strip()
+pinned_sid = pinned_id_arg.strip()
 target_secs = None
 if status_secs_arg.strip():
     try:
         target_secs = int(status_secs_arg.strip())
     except ValueError:
         target_secs = None
+work_start_secs = None
+if working_since_secs_arg.strip():
+    try:
+        work_start_secs = int(working_since_secs_arg.strip())
+    except ValueError:
+        work_start_secs = None
 
 def to_secs(ts):
     if not ts:
@@ -1386,7 +1551,7 @@ def latest_session_ctx(sid):
             return ctx, to_secs(msg_ts)
     return None, 0
 
-if explicit_sid or (cwd_arg.strip() and target_secs is not None):
+if explicit_sid or (cwd_arg.strip() and target_secs is not None) or (pinned_sid and cwd_arg.strip() and work_start_secs is not None):
     try:
         norm_cwd = os.path.realpath(cwd_arg.strip()) if cwd_arg.strip() else ""
         sess_cols = {r[1] for r in conn.execute("PRAGMA table_info(session)").fetchall()}
@@ -1424,6 +1589,19 @@ if explicit_sid or (cwd_arg.strip() and target_secs is not None):
                 if len(candidates) == 1 or (len(candidates) >= 2 and candidates[1][0] > candidates[0][0] + 30):
                     context_tokens = candidates[0][3]
                     resolved_sid = candidates[0][2]
+            elif norm_cwd and pinned_sid and work_start_secs is not None:
+                srow = conn.execute(
+                    f"SELECT id, directory FROM session WHERE id = ? AND {parent_cond}",
+                    (pinned_sid,),
+                ).fetchone()
+                if srow:
+                    s_dir = srow[1]
+                    cwd_ok = isinstance(s_dir, str) and s_dir.strip() and os.path.realpath(s_dir.strip()) == norm_cwd
+                    if cwd_ok:
+                        ctx, ts_s = latest_session_ctx(pinned_sid)
+                        if ctx and ts_s > 0 and ts_s >= max(0, work_start_secs - 5):
+                            context_tokens = ctx
+                            resolved_sid = pinned_sid
     except Exception:
         pass
 
@@ -1438,6 +1616,13 @@ print(json.dumps({"day_reqs": day_reqs, "day_toks": day_toks, "five_reqs": five_
         .and_then(|h| h.status_secs)
         .map(|s| s.to_string())
         .unwrap_or_default();
+    let pinned_id_arg = hint
+        .and_then(|h| h.pinned_session_id.as_deref())
+        .unwrap_or("");
+    let working_since_secs_arg = hint
+        .and_then(|h| h.working_since_secs)
+        .map(|s| s.to_string())
+        .unwrap_or_default();
     let Some(stdout) = run_command_stdout_with_timeout(
         "python3",
         [
@@ -1447,6 +1632,8 @@ print(json.dumps({"day_reqs": day_reqs, "day_toks": day_toks, "five_reqs": five_
             OsStr::new(cwd_arg),
             OsStr::new(session_id_arg),
             OsStr::new(&status_secs_arg),
+            OsStr::new(pinned_id_arg),
+            OsStr::new(&working_since_secs_arg),
         ],
         QUOTA_LOCAL_HELPER_TIMEOUT,
     ) else {
@@ -1860,15 +2047,21 @@ pub fn collect_claude_metrics_from_dir_cached(
 fn collect_claude_context_and_session_from_dir(
     projects_dir: &Path,
     cwd: &str,
-    session_id: Option<&str>,
+    explicit_session_id: Option<&str>,
+    pinned_session_id: Option<&str>,
     status_secs: Option<u64>,
+    working_since_secs: Option<u64>,
     now_secs: u64,
 ) -> (Option<ContextUsage>, Option<String>) {
-    let explicit_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
-    if !projects_dir.is_dir()
-        || cwd.trim().is_empty()
-        || (explicit_sid.is_none() && status_secs.is_none())
-    {
+    let Some(mode) = resolve_context_mode(
+        explicit_session_id,
+        pinned_session_id,
+        status_secs,
+        working_since_secs,
+    ) else {
+        return (None, None);
+    };
+    if !projects_dir.is_dir() || cwd.trim().is_empty() {
         return (None, None);
     }
     let target_cwd = canonicalize_or_normalize_path(cwd);
@@ -1878,9 +2071,20 @@ fn collect_claude_context_and_session_from_dir(
     files.retain(|(_, path)| !is_claude_subagent_transcript_path(path));
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    let mut explicit_best: Option<(u64, SystemTime, ContextUsage, Option<String>)> = None;
+    let mut direct_best: Option<(u64, SystemTime, ContextUsage, Option<String>)> = None;
     let mut settled_candidates = Vec::new();
-    for (mtime, path) in files.into_iter().take(32) {
+    let mut scanned_cwd_matches = 0usize;
+
+    for (mtime, path) in files.into_iter().take(256) {
+        if let Some(hc) = read_claude_head_cwd(&path) {
+            if hc != target_cwd {
+                continue;
+            }
+            scanned_cwd_matches += 1;
+            if scanned_cwd_matches > 32 {
+                break;
+            }
+        }
         let mtime_secs = mtime
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1890,42 +2094,67 @@ fn collect_claude_context_and_session_from_dir(
         else {
             continue;
         };
-        if let Some(target_sid) = explicit_sid {
-            let matches_sid = sess_id.as_deref() == Some(target_sid)
-                || path.file_stem().and_then(|s| s.to_str()) == Some(target_sid);
-            if matches_sid
-                && explicit_best
-                    .as_ref()
-                    .is_none_or(|(prev_ts, prev_m, _, _)| (eff_ts, mtime) > (*prev_ts, *prev_m))
-            {
-                explicit_best = Some((
-                    eff_ts,
-                    mtime,
-                    ctx,
-                    sess_id.or_else(|| Some(target_sid.to_string())),
-                ));
+        match mode {
+            ContextResolutionMode::Explicit(target_sid) => {
+                let matches_sid = sess_id.as_deref() == Some(target_sid)
+                    || path.file_stem().and_then(|s| s.to_str()) == Some(target_sid);
+                if matches_sid
+                    && direct_best
+                        .as_ref()
+                        .is_none_or(|(prev_ts, prev_m, _, _)| (eff_ts, mtime) > (*prev_ts, *prev_m))
+                {
+                    direct_best = Some((
+                        eff_ts,
+                        mtime,
+                        ctx,
+                        sess_id.or_else(|| Some(target_sid.to_string())),
+                    ));
+                }
             }
-        } else if let Some(target) = status_secs {
-            let diff = eff_ts.abs_diff(target);
-            if diff <= SETTLED_CONTEXT_MATCH_MAX_DIFF_SECS {
-                settled_candidates.push(SettledContextCandidate {
-                    diff,
-                    eff_ts,
-                    mtime,
-                    context: ctx,
-                    session_id: sess_id,
-                });
+            ContextResolutionMode::WorkingPin {
+                session_id: pid,
+                working_since_secs: work_start,
+            } => {
+                let matches_sid = sess_id.as_deref() == Some(pid)
+                    || path.file_stem().and_then(|s| s.to_str()) == Some(pid);
+                if matches_sid
+                    && eff_ts >= work_start.saturating_sub(WORKING_PIN_MAX_SKEW_SECS)
+                    && direct_best
+                        .as_ref()
+                        .is_none_or(|(prev_ts, prev_m, _, _)| (eff_ts, mtime) > (*prev_ts, *prev_m))
+                {
+                    direct_best = Some((
+                        eff_ts,
+                        mtime,
+                        ctx,
+                        sess_id.or_else(|| Some(pid.to_string())),
+                    ));
+                }
+            }
+            ContextResolutionMode::Settled(target) => {
+                let diff = eff_ts.abs_diff(target);
+                if diff <= SETTLED_CONTEXT_MATCH_MAX_DIFF_SECS {
+                    settled_candidates.push(SettledContextCandidate {
+                        diff,
+                        eff_ts,
+                        mtime,
+                        context: ctx,
+                        session_id: sess_id,
+                    });
+                }
             }
         }
     }
 
-    if explicit_sid.is_some() {
-        return match explicit_best {
-            Some((_, _, ctx, sid)) => (Some(ctx), sid),
-            None => (None, None),
-        };
+    match mode {
+        ContextResolutionMode::Explicit(_) | ContextResolutionMode::WorkingPin { .. } => {
+            match direct_best {
+                Some((_, _, ctx, sid)) => (Some(ctx), sid),
+                None => (None, None),
+            }
+        }
+        ContextResolutionMode::Settled(_) => select_unambiguous_settled_context(settled_candidates),
     }
-    select_unambiguous_settled_context(settled_candidates)
 }
 
 #[cfg(test)]
@@ -1935,7 +2164,16 @@ pub fn collect_claude_context_from_dir(
     status_secs: Option<u64>,
     now_secs: u64,
 ) -> Option<ContextUsage> {
-    collect_claude_context_and_session_from_dir(projects_dir, cwd, None, status_secs, now_secs).0
+    collect_claude_context_and_session_from_dir(
+        projects_dir,
+        cwd,
+        None,
+        None,
+        status_secs,
+        None,
+        now_secs,
+    )
+    .0
 }
 
 fn collect_claude_metrics_and_context(
@@ -1956,7 +2194,9 @@ fn collect_claude_metrics_and_context(
                 &projects_dir,
                 cwd,
                 hint.and_then(|h| h.conversation_id.as_deref()),
+                hint.and_then(|h| h.pinned_session_id.as_deref()),
                 hint.and_then(|h| h.status_secs),
+                hint.and_then(|h| h.working_since_secs),
                 now_secs,
             )
         })
@@ -2099,8 +2339,9 @@ pub fn resolve_antigravity_session_with_root(
     let script = r#"
 import datetime, json, os, re, sqlite3, sys, urllib.parse
 
-db_path, explicit_id, cwd_arg, title_arg, target_secs_arg, is_working_arg = sys.argv[1:7]
+db_path, explicit_id, cwd_arg, title_arg, target_secs_arg, is_working_arg, pinned_id_arg = sys.argv[1:8]
 is_working = is_working_arg.strip() == "1"
+pinned_id = pinned_id_arg.strip()
 target_secs = None
 if target_secs_arg.strip():
     try:
@@ -2245,13 +2486,21 @@ if target_id is None:
                 if len(close_diffs) >= 2 and close_diffs[1] <= close_diffs[0] + 30:
                     context_ambiguous = True
         else:
-            active_in_tier = sum(1 for c in winning_tier if c[3] == 1)
+            active_in_tier = [c for c in winning_tier if c[3] == 1]
             if best_tier == 4:
-                if len(winning_tier) > 1 and active_in_tier != 1:
+                if len(winning_tier) > 1 and len(active_in_tier) != 1:
+                    context_ambiguous = True
+            elif is_working:
+                if pinned_id and any(c[1] == pinned_id for c in active_in_tier):
+                    target_id = pinned_id
+                    context_ambiguous = False
+                elif len(active_in_tier) == 1:
+                    target_id = active_in_tier[0][1]
+                    context_ambiguous = False
+                else:
                     context_ambiguous = True
             else:
-                if (not is_working) or active_in_tier != 1:
-                    context_ambiguous = True
+                context_ambiguous = True
 
 out = []
 if target_id:
@@ -2272,6 +2521,7 @@ print(json.dumps({"root": target_id, "ids": out, "context_ambiguous": context_am
     let title_arg = hint.title.as_deref().unwrap_or("");
     let target_secs_arg = hint.status_secs.map(|s| s.to_string()).unwrap_or_default();
     let is_working_arg = if hint.is_working { "1" } else { "0" };
+    let pinned_id_arg = hint.pinned_session_id.as_deref().unwrap_or("");
     let Some(stdout) = run_command_stdout_with_timeout(
         "python3",
         [
@@ -2283,6 +2533,7 @@ print(json.dumps({"root": target_id, "ids": out, "context_ambiguous": context_am
             OsStr::new(title_arg),
             OsStr::new(&target_secs_arg),
             OsStr::new(is_working_arg),
+            OsStr::new(pinned_id_arg),
         ],
         QUOTA_LOCAL_HELPER_TIMEOUT,
     ) else {
@@ -2906,6 +3157,7 @@ conn.commit()
             title: Some("✳ Old Session · agy".to_string()),
             status_secs: None,
             is_working: false,
+            ..Default::default()
         };
         let ids_title = resolve_antigravity_session_ids(&tmp_dir, &title_hint);
         assert_eq!(ids_title, HashSet::from(["conv_idle_a".to_string()]));
@@ -2917,6 +3169,7 @@ conn.commit()
             title: Some("agy".to_string()),
             status_secs: None,
             is_working: false,
+            ..Default::default()
         };
         let ids_cwd = resolve_antigravity_session_ids(&tmp_dir, &cwd_hint);
         assert_eq!(
@@ -2936,6 +3189,7 @@ conn.commit()
             title: None,
             status_secs: None,
             is_working: false,
+            ..Default::default()
         };
         let ids_sub = resolve_antigravity_session_ids(&tmp_dir, &sub_hint);
         assert!(ids_sub.contains("conv_active_a"));
@@ -2947,6 +3201,7 @@ conn.commit()
             title: Some("zsh".to_string()),
             status_secs: None,
             is_working: false,
+            ..Default::default()
         };
         assert!(resolve_antigravity_session_ids(&tmp_dir, &none_hint).is_empty());
 
@@ -3553,6 +3808,7 @@ conn.commit()
                 title: None,
                 status_secs: Some(now_secs - 25),
                 is_working: false,
+                ..Default::default()
             },
         );
         assert_eq!(resolved.root_id.as_deref(), Some("conv_near"));
@@ -4071,6 +4327,8 @@ conn.commit()
                 &proj.to_string_lossy(),
                 None,
                 None,
+                None,
+                None,
                 now_secs,
             ),
             (None, None)
@@ -4080,7 +4338,9 @@ conn.commit()
                 &codex_dir,
                 &proj.to_string_lossy(),
                 None,
+                None,
                 Some(now_secs - 42),
+                None,
                 now_secs,
             ),
             (None, None)
@@ -4090,6 +4350,8 @@ conn.commit()
                 &codex_dir,
                 &proj.to_string_lossy(),
                 Some("codex-s1"),
+                None,
+                None,
                 None,
                 now_secs,
             ),
@@ -4106,7 +4368,9 @@ conn.commit()
                 &codex_dir,
                 &proj.to_string_lossy(),
                 None,
+                None,
                 Some(now_secs - 200),
+                None,
                 now_secs,
             ),
             (
@@ -4144,7 +4408,9 @@ conn.commit()
                 tmp_dir.join("claude_projects").as_path(),
                 &proj.to_string_lossy(),
                 None,
+                None,
                 Some(now_secs - 52),
+                None,
                 now_secs,
             ),
             (None, None)
@@ -4154,6 +4420,8 @@ conn.commit()
                 tmp_dir.join("claude_projects").as_path(),
                 &proj.to_string_lossy(),
                 Some("claude-s1"),
+                None,
+                None,
                 None,
                 now_secs,
             ),
@@ -4224,6 +4492,7 @@ conn.commit()
                 title: None,
                 status_secs: None,
                 is_working: true,
+                ..Default::default()
             }),
         );
         assert!(matches!(
@@ -4244,6 +4513,7 @@ conn.commit()
                 title: None,
                 status_secs: Some(now_secs - 42),
                 is_working: false,
+                ..Default::default()
             }),
         );
         assert!(matches!(
@@ -4264,6 +4534,7 @@ conn.commit()
                 title: None,
                 status_secs: Some(now_secs - 180),
                 is_working: false,
+                ..Default::default()
             }),
         );
         assert!(matches!(
@@ -4287,6 +4558,7 @@ conn.commit()
                 title: None,
                 status_secs: None,
                 is_working: true,
+                ..Default::default()
             }),
         );
         assert!(matches!(
@@ -4342,6 +4614,7 @@ conn.commit()
                 title: None,
                 status_secs: None,
                 is_working: true,
+                ..Default::default()
             },
         );
         assert!(agy_ambig.context_ambiguous);
@@ -4354,6 +4627,7 @@ conn.commit()
                 title: None,
                 status_secs: None,
                 is_working: true,
+                ..Default::default()
             },
         );
         assert!(!agy_explicit.context_ambiguous);
@@ -4428,17 +4702,22 @@ conn.commit()
         let _ = tracker.focused_quota(&world);
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(observed_hints.lock().unwrap()[0].conversation_id, None);
+        assert_eq!(observed_hints.lock().unwrap()[0].pinned_session_id, None);
 
-        // Next turn working: pin must preserve session_id across invalidate_terminal
+        // Next turn working: inferred pin populates pinned_session_id (leaving explicit conversation_id None)
         tracker.invalidate_terminal("t_pin");
         {
             let term = world.terminals.get_mut("t_pin").unwrap();
             term.status_word = Some("working".to_string());
+            term.status_ms = Some((now_secs - 5) * 1000);
         }
         let _ = tracker.focused_quota(&world);
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed_hints.lock().unwrap()[1].conversation_id, None);
         assert_eq!(
-            observed_hints.lock().unwrap()[1].conversation_id.as_deref(),
+            observed_hints.lock().unwrap()[1]
+                .pinned_session_id
+                .as_deref(),
             Some("pinned-s1")
         );
         assert!(observed_hints.lock().unwrap()[1].is_working);
@@ -4452,17 +4731,690 @@ conn.commit()
         assert_eq!(after_reset.context, None);
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(observed_hints.lock().unwrap()[2].conversation_id, None);
+        assert_eq!(observed_hints.lock().unwrap()[2].pinned_session_id, None);
 
-        // Cwd change after re-pinning: pin drops
+        // Settled Turn 1 pins before working Turn 2, then cwd change drops pin synchronously
         {
             let term = world.terminals.get_mut("t_pin").unwrap();
+            term.status_word = Some("done".to_string());
             term.turn = 1;
+        }
+        tracker.invalidate_terminal("t_pin");
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        {
+            let term = world.terminals.get_mut("t_pin").unwrap();
+            term.status_word = Some("working".to_string());
             term.cwd = proj_other.to_string_lossy().into_owned();
         }
         let after_cwd = tracker.focused_quota(&world).unwrap();
         assert_eq!(after_cwd.context, None);
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(observed_hints.lock().unwrap()[3].conversation_id, None);
+        assert_eq!(observed_hints.lock().unwrap()[4].conversation_id, None);
+        assert_eq!(observed_hints.lock().unwrap()[4].pinned_session_id, None);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn revalidates_inferred_pins_on_settled_turns_and_clears_on_lifecycle_changes() {
+        use crate::model::{SharedSpace, SharedTab};
+        use std::collections::VecDeque;
+        use std::io::Write;
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let now_secs = now_unix_secs().max(40 * 86_400);
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hct_test_pin_revalidation_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let proj = tmp_dir.join("proj");
+        let proj_noise = tmp_dir.join("proj_noise");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&proj_noise).unwrap();
+
+        // 1. UsageTracker settled revalidation + plain-shell / unfocused lifecycle invalidation
+        let observed: Arc<Mutex<Vec<AgySessionHint>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_bg = Arc::clone(&observed);
+        let scripted_sids: Arc<Mutex<VecDeque<Option<String>>>> =
+            Arc::new(Mutex::new(VecDeque::from([
+                Some("sess-1".to_string()), // settled turn 2 -> pin sess-1
+                Some("sess-1".to_string()), // working turn 3 -> confirm sess-1
+                Some("sess-2".to_string()), // settled turn 3 -> revalidate & switch pin to sess-2
+                Some("sess-2".to_string()), // working turn 4 -> confirm sess-2
+                None,                       // settled turn 4 (ambiguous) -> clear pin
+                None,                       // working turn 5 -> pin remains None
+                Some("sess-3".to_string()), // settled turn 5 -> pin sess-3
+            ])));
+        let scripted_bg = Arc::clone(&scripted_sids);
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let tracker = UsageTracker::new_with_collector(
+            move |kind, hint, _, _| {
+                if let Some(h) = hint {
+                    observed_bg.lock().unwrap().push(h.clone());
+                }
+                let sid = scripted_bg
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Some("fallback-sid".to_string()));
+                let tokens = if sid.is_some() { 50_000 } else { 0 };
+                QuotaFetchOutcome::Authoritative {
+                    metrics: vec![QuotaMetric {
+                        window_label: if kind == AgentKind::Claude {
+                            "5h".to_string()
+                        } else {
+                            "7d".to_string()
+                        },
+                        remaining_percent: 80.0,
+                        value_text: None,
+                        detail: None,
+                    }],
+                    context: (tokens > 0).then_some(ContextUsage {
+                        tokens,
+                        window: None,
+                    }),
+                    resolved_session_id: sid,
+                }
+            },
+            move || {
+                let _ = done_tx.send(());
+            },
+        );
+
+        let mut world = World::default();
+        world.terminals.insert(
+            "t_main".to_string(),
+            TerminalInfo {
+                address: "t_main".to_string(),
+                title: "codex".to_string(),
+                cwd: proj.to_string_lossy().into_owned(),
+                fg_name: Some("codex".to_string()),
+                fg_argv: vec!["codex".into()],
+                status_app: Some("codex".to_string()),
+                status_word: Some("done".to_string()),
+                status_ms: Some((now_secs - 100) * 1000),
+                turn: 2,
+                ..Default::default()
+            },
+        );
+        world.terminals.insert(
+            "t_other".to_string(),
+            TerminalInfo {
+                address: "t_other".to_string(),
+                title: "zsh".to_string(),
+                cwd: proj.to_string_lossy().into_owned(),
+                fg_name: Some("zsh".to_string()),
+                ..Default::default()
+            },
+        );
+        world.doc.spaces.push(SharedSpace {
+            id: "s1".to_string(),
+            name: "Main".to_string(),
+            folder: String::new(),
+            tabs: vec![
+                SharedTab {
+                    id: "tab1".to_string(),
+                    name: "main".to_string(),
+                    root: serde_json::json!({
+                        "type": "block",
+                        "content": { "terminal": "t_main" }
+                    }),
+                    rest: Default::default(),
+                },
+                SharedTab {
+                    id: "tab2".to_string(),
+                    name: "other".to_string(),
+                    root: serde_json::json!({
+                        "type": "block",
+                        "content": { "terminal": "t_other" }
+                    }),
+                    rest: Default::default(),
+                },
+            ],
+            rest: Default::default(),
+        });
+        world.active_space_idx = 0;
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab1".to_string());
+        world
+            .active_term_by_tab
+            .insert("tab1".to_string(), "t_main".to_string());
+        world
+            .active_term_by_tab
+            .insert("tab2".to_string(), "t_other".to_string());
+
+        // Settled turn 2 -> pins "sess-1"
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Working turn 3 -> sends pinned_session_id = Some("sess-1"), conversation_id = None
+        tracker.invalidate_terminal("t_main");
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("working".to_string());
+            t.status_ms = Some((now_secs - 50) * 1000);
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed.lock().unwrap()[1].conversation_id, None);
+        assert_eq!(
+            observed.lock().unwrap()[1].pinned_session_id.as_deref(),
+            Some("sess-1")
+        );
+
+        // Settled turn 3 -> must NOT send pinned_session_id; collector returns "sess-2" (/new!)
+        tracker.invalidate_terminal("t_main");
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("done".to_string());
+            t.status_ms = Some((now_secs - 20) * 1000);
+            t.turn = 3;
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed.lock().unwrap()[2].pinned_session_id, None);
+        assert_eq!(observed.lock().unwrap()[2].status_secs, Some(now_secs - 20));
+
+        // Working turn 4 -> sends updated pinned_session_id = Some("sess-2")
+        tracker.invalidate_terminal("t_main");
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("working".to_string());
+            t.status_ms = Some((now_secs - 10) * 1000);
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            observed.lock().unwrap()[3].pinned_session_id.as_deref(),
+            Some("sess-2")
+        );
+
+        // Settled turn 4 returning resolved_session_id = None clears prior "sess-2" pin
+        tracker.invalidate_terminal("t_main");
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("done".to_string());
+            t.turn = 4;
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Next working turn has pinned_session_id == None (cannot resurrect cleared pin!)
+        tracker.invalidate_terminal("t_main");
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("working".to_string());
+            t.status_ms = Some((now_secs - 8) * 1000);
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            observed.lock().unwrap().last().unwrap().pinned_session_id,
+            None
+        );
+
+        // Settled turn 5 -> pin "sess-3", then bounce through plain shell synchronously inside focused_quota
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("done".to_string());
+            t.turn = 5;
+            t.status_ms = Some((now_secs - 5) * 1000);
+        }
+        tracker.invalidate_terminal("t_main");
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap(); // pops Some("sess-3")
+
+        // Focused terminal exits to plain shell -> focused_quota returns None and clears pin synchronously
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.fg_name = Some("zsh".to_string());
+            t.fg_argv = vec!["zsh".into()];
+            t.status_app = None;
+            t.status_word = None;
+        }
+        assert!(tracker.focused_quota(&world).is_none());
+
+        // Agent restarts in same terminal at SAME turn & SAME cwd -> pin must be None
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.fg_name = Some("codex".to_string());
+            t.fg_argv = vec!["codex".into()];
+            t.status_app = Some("codex".to_string());
+            t.status_word = Some("working".to_string());
+            t.status_ms = Some((now_secs - 2) * 1000);
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            observed.lock().unwrap().last().unwrap().pinned_session_id,
+            None
+        );
+
+        // Unfocused terminal lifecycle clearing via observe_world (fg_argv change & exited state)
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("done".to_string());
+            t.turn = 6;
+        }
+        tracker.invalidate_terminal("t_main");
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Switch focus away to tab2 ("t_other"), mutate t_main.fg_argv while unfocused, call observe_world
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab2".to_string());
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.fg_argv = vec!["codex".into(), "--continue".into()];
+        }
+        tracker.observe_world(&world);
+        // Switch back to tab1 while working -> pin was cleared while unfocused
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab1".to_string());
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("working".to_string());
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            observed.lock().unwrap().last().unwrap().pinned_session_id,
+            None
+        );
+
+        // Unfocused terminal transitioning to state = "exited" clears pin via observe_world
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("done".to_string());
+            t.turn = 7;
+        }
+        tracker.invalidate_terminal("t_main");
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab2".to_string());
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.state = "exited".to_string();
+        }
+        tracker.observe_world(&world);
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.state = "running".to_string();
+            t.status_word = Some("working".to_string());
+        }
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab1".to_string());
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            observed.lock().unwrap().last().unwrap().pinned_session_id,
+            None
+        );
+
+        // 2. Codex / Claude / OpenCode working-pin timestamp gate + cwd-before-cap scan order
+        let codex_dir = tmp_dir.join("codex_gate");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let target_codex = codex_dir.join("target.jsonl");
+        {
+            let mut f = File::create(&target_codex).unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"codex-old\",\"cwd\":{:?},\"source\":\"cli\"}}}}",
+                proj.to_string_lossy()
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":400000,\"last_token_usage\":{{\"input_tokens\":31000}}}}}}}}",
+                now_secs - 200
+            )
+            .unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(300))
+                .unwrap();
+        }
+        // Stale pin (eff_ts = now - 200 < work_start(now - 50) - 5) fails closed; active & explicit succeed
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                Some("codex-old"),
+                None,
+                Some(now_secs - 50),
+                now_secs,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                Some("codex-old"),
+                None,
+                Some(now_secs - 196),
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 31_000,
+                    window: Some(400_000),
+                }),
+                Some("codex-old".to_string()),
+            )
+        );
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                Some("codex-old"),
+                None,
+                None,
+                Some(now_secs - 50),
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 31_000,
+                    window: Some(400_000),
+                }),
+                Some("codex-old".to_string()),
+            )
+        );
+
+        // Populate 70 newer Codex noise files in another directory -> target still found past 64 noise files
+        for idx in 0..70 {
+            let p = codex_dir.join(format!("noise_{idx:03}.jsonl"));
+            let mut f = File::create(&p).unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"noise-{idx}\",\"cwd\":{:?},\"source\":\"cli\"}}}}",
+                proj_noise.to_string_lossy()
+            )
+            .unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(10))
+                .unwrap();
+        }
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                Some("codex-old"),
+                None,
+                Some(now_secs - 196),
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 31_000,
+                    window: Some(400_000),
+                }),
+                Some("codex-old".to_string()),
+            )
+        );
+
+        // Claude working-pin timestamp gate + cwd-before-cap past 36 newer noise files
+        let claude_root = tmp_dir.join("claude_gate");
+        fs::create_dir_all(claude_root.join("proj")).unwrap();
+        fs::create_dir_all(claude_root.join("noise")).unwrap();
+        let target_claude = claude_root.join("proj/claude-old.jsonl");
+        {
+            let mut f = File::create(&target_claude).unwrap();
+            writeln!(
+                f,
+                "{{\"sessionId\":\"claude-old\",\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":false,\"message\":{{\"usage\":{{\"input_tokens\":62000}}}}}}",
+                proj.to_string_lossy(),
+                now_secs - 200
+            )
+            .unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(300))
+                .unwrap();
+        }
+        for idx in 0..36 {
+            let p = claude_root.join(format!("noise/noise_{idx:02}.jsonl"));
+            let mut f = File::create(&p).unwrap();
+            writeln!(
+                f,
+                "{{\"sessionId\":\"cn-{idx}\",\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":false,\"message\":{{\"usage\":{{\"input_tokens\":500}}}}}}",
+                proj_noise.to_string_lossy(),
+                now_secs - 10
+            )
+            .unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(10))
+                .unwrap();
+        }
+        assert_eq!(
+            collect_claude_context_and_session_from_dir(
+                &claude_root,
+                &proj.to_string_lossy(),
+                None,
+                Some("claude-old"),
+                None,
+                Some(now_secs - 50),
+                now_secs,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            collect_claude_context_and_session_from_dir(
+                &claude_root,
+                &proj.to_string_lossy(),
+                None,
+                Some("claude-old"),
+                None,
+                Some(now_secs - 196),
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 62_000,
+                    window: None,
+                }),
+                Some("claude-old".to_string()),
+            )
+        );
+
+        // OpenCode working-pin timestamp gate
+        let oc_db = tmp_dir.join("oc_gate.db");
+        let py_oc = r#"
+import json, sqlite3, sys
+db_path, proj, msg_ts = sys.argv[1:4]
+msg_ms = int(msg_ts) * 1000
+conn = sqlite3.connect(db_path)
+conn.execute(
+    "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, time_updated INTEGER, time_created INTEGER)"
+)
+conn.execute(
+    "CREATE TABLE session_message (session_id TEXT, type TEXT, time_created INTEGER, data TEXT)"
+)
+conn.execute("INSERT INTO session VALUES (?,?,?,?,?)", ("oc_pin", proj, None, msg_ms, msg_ms))
+conn.execute(
+    "INSERT INTO session_message VALUES (?,?,?,?)",
+    ("oc_pin", "assistant", msg_ms, json.dumps({"tokens": {"input": 27000, "output": 20}})),
+)
+conn.commit()
+"#;
+        let old_ts_s = (now_secs - 200).to_string();
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_oc),
+                oc_db.as_os_str(),
+                proj.as_os_str(),
+                OsStr::new(&old_ts_s),
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+        let cfg = QuotaFileConfig::default();
+        assert!(matches!(
+            collect_opencode_metrics_from_db(
+                &oc_db,
+                now_secs,
+                &cfg,
+                Some(&AgySessionHint {
+                    pinned_session_id: Some("oc_pin".to_string()),
+                    cwd: Some(proj.to_string_lossy().into_owned()),
+                    working_since_secs: Some(now_secs - 50),
+                    is_working: true,
+                    ..Default::default()
+                }),
+            ),
+            QuotaFetchOutcome::Authoritative {
+                context: None,
+                resolved_session_id: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            collect_opencode_metrics_from_db(
+                &oc_db,
+                now_secs,
+                &cfg,
+                Some(&AgySessionHint {
+                    pinned_session_id: Some("oc_pin".to_string()),
+                    cwd: Some(proj.to_string_lossy().into_owned()),
+                    working_since_secs: Some(now_secs - 196),
+                    is_working: true,
+                    ..Default::default()
+                }),
+            ),
+            QuotaFetchOutcome::Authoritative {
+                context: Some(ContextUsage {
+                    tokens: 27_000,
+                    window: None
+                }),
+                resolved_session_id: Some(ref sid),
+                ..
+            } if sid == "oc_pin"
+        ));
+        assert!(matches!(
+            collect_opencode_metrics_from_db(
+                &oc_db,
+                now_secs,
+                &cfg,
+                Some(&AgySessionHint {
+                    conversation_id: Some("oc_pin".to_string()),
+                    cwd: Some(proj.to_string_lossy().into_owned()),
+                    working_since_secs: Some(now_secs - 50),
+                    is_working: true,
+                    ..Default::default()
+                }),
+            ),
+            QuotaFetchOutcome::Authoritative {
+                context: Some(ContextUsage {
+                    tokens: 27_000,
+                    window: None
+                }),
+                resolved_session_id: Some(ref sid),
+                ..
+            } if sid == "oc_pin"
+        ));
+
+        // 3. Antigravity working-pin DB revalidation
+        let agy_root = tmp_dir.join("agy_gate");
+        fs::create_dir_all(agy_root.join("brain")).unwrap();
+        let agy_db = agy_root.join("conversation_summaries.db");
+        let py_agy = r#"
+import datetime, json, sqlite3, sys
+db_path, proj, idle_s, active_s = sys.argv[1:5]
+conn = sqlite3.connect(db_path)
+conn.execute(
+    "CREATE TABLE conversation_summaries ("
+    "conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, "
+    "parent_conversation_id TEXT, not_fully_idle INTEGER, last_modified_time TEXT)"
+)
+uri = json.dumps(["file://" + proj])
+fmt = lambda sec: datetime.datetime.fromtimestamp(int(sec), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+conn.executemany(
+    "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?)",
+    [
+        ("conv_old_idle", "Older", uri, "", 0, fmt(idle_s)),
+        ("conv_a1", "Active One", uri, "", 1, fmt(active_s)),
+        ("conv_a2", "Active Two", uri, "", 1, fmt(active_s)),
+    ],
+)
+conn.commit()
+"#;
+        let idle_s = (now_secs - 500).to_string();
+        let active_s = (now_secs - 10).to_string();
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_agy),
+                agy_db.as_os_str(),
+                proj.as_os_str(),
+                OsStr::new(&idle_s),
+                OsStr::new(&active_s),
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+
+        // Active pin disambiguates 2 concurrent active conversations
+        let agy_pinned_active = resolve_antigravity_session_with_root(
+            &agy_root,
+            &AgySessionHint {
+                pinned_session_id: Some("conv_a1".to_string()),
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                is_working: true,
+                ..Default::default()
+            },
+        );
+        assert!(!agy_pinned_active.context_ambiguous);
+        assert_eq!(agy_pinned_active.root_id.as_deref(), Some("conv_a1"));
+
+        // Settled turn ignores stale pinned_session_id and picks conv_old_idle by status_secs
+        let agy_settled = resolve_antigravity_session_with_root(
+            &agy_root,
+            &AgySessionHint {
+                pinned_session_id: Some("conv_a1".to_string()),
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                status_secs: Some(now_secs - 500),
+                is_working: false,
+                ..Default::default()
+            },
+        );
+        assert!(!agy_settled.context_ambiguous);
+        assert_eq!(agy_settled.root_id.as_deref(), Some("conv_old_idle"));
+
+        // Idle stale pin is rejected in favor of a single newly active conversation
+        let py_agy_single = r#"
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = 'conv_a2'")
+conn.commit()
+"#;
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_agy_single),
+                agy_db.as_os_str()
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+        let agy_idle_pin = resolve_antigravity_session_with_root(
+            &agy_root,
+            &AgySessionHint {
+                pinned_session_id: Some("conv_old_idle".to_string()),
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                is_working: true,
+                ..Default::default()
+            },
+        );
+        assert!(!agy_idle_pin.context_ambiguous);
+        assert_eq!(agy_idle_pin.root_id.as_deref(), Some("conv_a1"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

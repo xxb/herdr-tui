@@ -5100,6 +5100,7 @@ fn run_app_loop(
         for addr in obs_pre.completed_addrs {
             usage_tracker.invalidate_terminal(&addr);
         }
+        usage_tracker.observe_world(world);
         let pre_is_agent = is_active_tab_agent(world);
         let pre_ts_entries = active_addr
             .as_deref()
@@ -6746,6 +6747,7 @@ fn run_app_loop(
         for addr in obs_post.completed_addrs {
             usage_tracker.invalidate_terminal(&addr);
         }
+        usage_tracker.observe_world(world);
 
         let focused_quota = usage_tracker.focused_quota(world);
         has_focused_agent = focused_quota.is_some();
