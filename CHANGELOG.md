@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.1](https://github.com/xxb/herdr-tui/compare/v0.17.0...v0.17.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **timestamps:** strip footer banners below input prompt and use native herdr-core fields ([#125](https://github.com/xxb/herdr-tui/issues/125)) ([118570d](https://github.com/xxb/herdr-tui/commit/118570d9ec0294c37e54db81c48259bec8d0a69c))
+
 ## [0.17.0](https://github.com/xxb/herdr-tui/compare/v0.16.0...v0.17.0) (2026-12-01)
 
 
