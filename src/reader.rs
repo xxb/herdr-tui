@@ -15,6 +15,7 @@ pub enum ReaderRunStyle {
     Bold = 1,
     Muted = 2,
     Code = 3,
+    Timestamp = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +153,7 @@ struct RawLine {
     is_process: bool,
     is_turn_start: bool,
     is_shell_prompt: bool,
+    is_timestamp: bool,
 }
 
 impl RawLine {
@@ -163,6 +165,13 @@ impl RawLine {
         Self::meta(RawKind::Divider(kind))
     }
 
+    fn timestamp(label: String) -> Self {
+        Self {
+            is_timestamp: true,
+            ..Self::meta(RawKind::Text(label))
+        }
+    }
+
     fn meta(kind: RawKind) -> Self {
         Self {
             kind,
@@ -171,6 +180,7 @@ impl RawLine {
             is_process: false,
             is_turn_start: false,
             is_shell_prompt: false,
+            is_timestamp: false,
         }
     }
 
@@ -184,6 +194,12 @@ impl RawLine {
 
 fn is_box_or_rule_char(c: char) -> bool {
     c.is_whitespace() || ('\u{2500}'..='\u{257F}').contains(&c)
+}
+
+pub(crate) fn is_box_or_rule_line(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && (trimmed.chars().all(is_box_or_rule_char)
+            || (trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'-' || b == b'=')))
 }
 
 fn is_horizontal_rule(s: &str) -> bool {
@@ -300,7 +316,7 @@ fn starts_with_tool_call_syntax(rest: &str) -> bool {
         })
 }
 
-fn is_agent_user_prompt(text: &str) -> bool {
+pub(crate) fn is_agent_user_prompt(text: &str) -> bool {
     let indent = text.bytes().take_while(|&b| b == b' ').count();
     if indent > 2 {
         return false;
@@ -425,11 +441,42 @@ fn is_markdown_heading(text: &str) -> bool {
     indent <= 2 && (1..=6).contains(&hashes) && rest.as_bytes().get(hashes) == Some(&b' ')
 }
 
-fn is_trailing_chrome(line: &RawLine) -> bool {
-    if line.is_code_body || line.is_fence {
+pub(crate) fn is_elapsed_summary_row(trimmed: &str) -> bool {
+    if trimmed.is_empty() || trimmed.chars().count() > 64 {
         return false;
     }
-    let trimmed = line.text().trim();
+    let stripped = trimmed
+        .trim_start_matches(['✻', '✽', '✶', '✳', '✢', '·', '•', '●', '▸', '○', '◈'])
+        .trim();
+    let Some((verb, dur)) = stripped
+        .split_once(" for ")
+        .or_else(|| stripped.split_once(" in "))
+    else {
+        return false;
+    };
+    let verb_words: Vec<&str> = verb.split_whitespace().collect();
+    if verb_words.is_empty()
+        || verb_words.len() > 3
+        || !verb_words
+            .iter()
+            .all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphabetic()))
+    {
+        return false;
+    }
+    let dur_words: Vec<&str> = dur.trim_end_matches('.').split_whitespace().collect();
+    !dur_words.is_empty()
+        && dur_words.len() <= 3
+        && dur_words.iter().all(|w| {
+            let digits = w.bytes().take_while(|b| b.is_ascii_digit()).count();
+            digits > 0
+                && matches!(
+                    &w[digits..],
+                    "ms" | "s" | "m" | "h" | "sec" | "secs" | "min" | "mins"
+                )
+        })
+}
+
+pub(crate) fn is_trailing_chrome_text(trimmed: &str) -> bool {
     if matches!(trimmed, "❯" | "›" | ">") {
         return true;
     }
@@ -460,9 +507,15 @@ fn is_trailing_chrome(line: &RawLine) -> bool {
                 "tokens",
                 "shift+tab",
                 "ctrl+",
+                "% left",
             ]
             .iter()
             .any(|k| lower.contains(k)))
+        || (!trimmed.starts_with(['-', '*', '>', '•', '●', '○', '▸', '◈', '⎿', '↳', '└'])
+            && trimmed.chars().count() <= 80
+            && ["accept edits", "bypass permissions", "plan mode"]
+                .iter()
+                .any(|k| lower.contains(k)))
     {
         return true;
     }
@@ -481,6 +534,13 @@ fn is_trailing_chrome(line: &RawLine) -> bool {
         ]
         .iter()
         .any(|h| lower.contains(h))
+}
+
+fn is_trailing_chrome(line: &RawLine) -> bool {
+    if line.is_code_body || line.is_fence {
+        return false;
+    }
+    is_trailing_chrome_text(line.text().trim())
 }
 
 fn is_cjk_join_char(ch: char) -> bool {
@@ -519,7 +579,12 @@ fn is_reflowable_prose(line: &RawLine) -> bool {
     let RawKind::Text(s) = &line.kind else {
         return false;
     };
-    if line.is_code_body || line.is_fence || line.is_process || line.is_turn_start {
+    if line.is_code_body
+        || line.is_fence
+        || line.is_process
+        || line.is_turn_start
+        || line.is_timestamp
+    {
         return false;
     }
     let trimmed = s.trim_start();
@@ -710,7 +775,7 @@ fn normalize_and_style(
                     last_turn = Some(i);
                     first_body_after_last_turn = None;
                     first_non_proc_after_last_turn = None;
-                } else if last_turn.is_some() {
+                } else if last_turn.is_some() && !l.is_timestamp {
                     if first_body_after_last_turn.is_none() {
                         first_body_after_last_turn = Some(i);
                     }
@@ -721,7 +786,9 @@ fn normalize_and_style(
                 if l.is_shell_prompt {
                     last_shell = Some(i);
                 }
-                let style = if l.is_code_body {
+                let style = if l.is_timestamp {
+                    ReaderRunStyle::Timestamp
+                } else if l.is_code_body {
                     ReaderRunStyle::Code
                 } else if l.is_process {
                     ReaderRunStyle::Muted
@@ -779,13 +846,162 @@ fn is_shell_prompt_line(text: &str) -> bool {
     false
 }
 
+fn inject_reader_turn_timestamps(
+    lines: &mut Vec<RawLine>,
+    timestamps: &[crate::timestamps::ReplyTimestampEntry],
+    allow_tail_fallback: bool,
+    now_secs: u64,
+    utc_offset_secs: i64,
+) {
+    if timestamps.is_empty() || lines.is_empty() {
+        return;
+    }
+
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        if matches!(line.kind, RawKind::Divider(ReaderDividerKind::Major)) {
+            if start < idx {
+                ranges.push(start..idx);
+            }
+            start = idx + 1;
+        }
+    }
+    if start < lines.len() {
+        ranges.push(start..lines.len());
+    }
+    if ranges.is_empty() {
+        return;
+    }
+
+    let turn_effective: Vec<Vec<(usize, String)>> = ranges
+        .into_iter()
+        .map(|range| {
+            let mut trim_end = range.end;
+            while trim_end > range.start
+                && lines.get(trim_end - 1).is_some_and(|l| {
+                    matches!(l.kind, RawKind::Blank | RawKind::Divider(_)) || is_trailing_chrome(l)
+                })
+            {
+                trim_end -= 1;
+            }
+            let mut eff = Vec::new();
+            for (idx, line) in lines.iter().enumerate().take(trim_end).skip(range.start) {
+                if line.is_turn_start
+                    || line.is_process
+                    || line.is_timestamp
+                    || is_trailing_chrome(line)
+                {
+                    continue;
+                }
+                if let RawKind::Text(ref s) = line.kind {
+                    let norm = crate::timestamps::normalize_anchor_line(s);
+                    if !norm.is_empty() {
+                        eff.push((idx, norm));
+                    }
+                }
+            }
+            eff
+        })
+        .collect();
+
+    let mut assigned_turn: Vec<Option<usize>> = vec![None; turn_effective.len()];
+    let mut used_entries = vec![false; timestamps.len()];
+    let mut upper_turn = turn_effective.len();
+
+    for (entry_idx, entry) in timestamps.iter().enumerate().rev() {
+        if entry.anchor_lines.is_empty() || upper_turn == 0 {
+            continue;
+        }
+        let matched = (0..upper_turn).rev().find(|&t_idx| {
+            let eff = &turn_effective[t_idx];
+            if eff.is_empty() {
+                return false;
+            }
+            let texts: Vec<String> = eff.iter().map(|(_, s)| s.clone()).collect();
+            if crate::timestamps::match_anchor_tail(&texts, &entry.anchor_lines) {
+                return true;
+            }
+            texts.len() >= 2
+                && is_elapsed_summary_row(texts.last().unwrap().trim())
+                && crate::timestamps::match_anchor_tail(
+                    &texts[..texts.len() - 1],
+                    &entry.anchor_lines,
+                )
+        });
+        if let Some(t_idx) = matched {
+            assigned_turn[t_idx] = Some(entry_idx);
+            used_entries[entry_idx] = true;
+            upper_turn = t_idx;
+        }
+    }
+
+    if allow_tail_fallback {
+        let last_entry_idx = timestamps.len() - 1;
+        let last_turn_idx = turn_effective.len() - 1;
+        if assigned_turn[last_turn_idx].is_none()
+            && !turn_effective[last_turn_idx].is_empty()
+            && !used_entries[last_entry_idx]
+        {
+            assigned_turn[last_turn_idx] = Some(last_entry_idx);
+        }
+    }
+
+    let mut insertions: Vec<(usize, String)> = turn_effective
+        .iter()
+        .zip(assigned_turn.iter())
+        .filter_map(|(eff, opt_entry)| {
+            let entry_idx = (*opt_entry)?;
+            let last_line_idx = eff.last()?.0;
+            let label = crate::timestamps::format_reply_timestamp(
+                timestamps[entry_idx].completed_at_secs,
+                now_secs,
+                utc_offset_secs,
+            );
+            Some((last_line_idx + 1, label))
+        })
+        .collect();
+    insertions.sort_by_key(|b| std::cmp::Reverse(b.0));
+    for (pos, label) in insertions {
+        lines.insert(pos, RawLine::timestamp(label));
+    }
+}
+
 /// Build a structured [`ReaderDoc`] from plain terminal text (from `hc terminal.read` or screen fallback).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_reader_doc_from_text(
     text: &str,
     title: &str,
     is_agent: bool,
     clean_mode: bool,
     source_note: Option<String>,
+) -> ReaderDoc {
+    build_reader_doc_from_text_with_timestamps(
+        text,
+        title,
+        is_agent,
+        clean_mode,
+        source_note,
+        &[],
+        false,
+        0,
+        0,
+    )
+}
+
+/// Build a structured [`ReaderDoc`] and attach passive agent reply completion timestamps beneath
+/// matched turns (with optional latest-turn fallback when settled).
+#[allow(clippy::too_many_arguments)]
+pub fn build_reader_doc_from_text_with_timestamps(
+    text: &str,
+    title: &str,
+    is_agent: bool,
+    clean_mode: bool,
+    source_note: Option<String>,
+    timestamps: &[crate::timestamps::ReplyTimestampEntry],
+    allow_tail_fallback: bool,
+    now_secs: u64,
+    utc_offset_secs: i64,
 ) -> ReaderDoc {
     let mut parsed = Vec::new();
     let (mut in_code_fence, mut prev_is_process) = (false, false);
@@ -822,6 +1038,7 @@ pub fn build_reader_doc_from_text(
             is_process,
             is_turn_start,
             is_shell_prompt,
+            is_timestamp: false,
         });
     }
 
@@ -882,6 +1099,13 @@ pub fn build_reader_doc_from_text(
             }
             parsed_full.push(line);
         }
+        inject_reader_turn_timestamps(
+            &mut parsed_full,
+            timestamps,
+            allow_tail_fallback,
+            now_secs,
+            utc_offset_secs,
+        );
         let (lines, last_turn, body_after, _) = normalize_and_style(parsed_full, true, false);
         let (lines, [last_turn, body_after, _]) =
             cap_lines_preserving_fences(lines, FULL_MAX_SCAN_ROWS, [last_turn, body_after, None]);
@@ -965,6 +1189,13 @@ pub fn build_reader_doc_from_text(
         }
     }
 
+    inject_reader_turn_timestamps(
+        &mut collapsed,
+        timestamps,
+        allow_tail_fallback,
+        now_secs,
+        utc_offset_secs,
+    );
     let (lines, last_turn, body_after, _) = normalize_and_style(collapsed, true, true);
     let raw_anchor = body_after.or(last_turn).unwrap_or(0);
     let anchor_line = if lines.is_empty() {
@@ -1449,5 +1680,97 @@ mod tests {
             heading,
             ReaderLineKind::Text(runs) if runs.iter().any(|(_, st)| *st == ReaderRunStyle::Bold)
         ));
+    }
+
+    #[test]
+    fn reader_injects_turn_timestamps_in_clean_and_full_modes_with_tail_fallback() {
+        let base_secs = 1_700_000_000u64;
+        let transcript = concat!(
+            "> First ask\n",
+            "▸ Thought for 1s\n",
+            "Answer one.\n",
+            "> Second ask\n",
+            "Answer two.\n",
+            "───\n",
+            "❯ \n",
+            "? for shortcuts\n",
+        );
+        let entries = vec![
+            crate::timestamps::ReplyTimestampEntry {
+                turn: 1,
+                completed_at_secs: base_secs,
+                anchor_lines: vec!["Answer one.".to_string()],
+            },
+            crate::timestamps::ReplyTimestampEntry {
+                turn: 2,
+                completed_at_secs: base_secs + 120,
+                anchor_lines: vec!["non-matching-tail-forcing-fallback".to_string()],
+            },
+        ];
+        let t1_str = crate::timestamps::format_reply_timestamp(base_secs, base_secs + 180, 0);
+        let t2_str = crate::timestamps::format_reply_timestamp(base_secs + 120, base_secs + 180, 0);
+
+        for clean in [true, false] {
+            let doc = build_reader_doc_from_text_with_timestamps(
+                transcript,
+                "codex",
+                true,
+                clean,
+                None,
+                &entries,
+                true,
+                base_secs + 180,
+                0,
+            );
+            let ts1_idx = doc
+                .lines
+                .iter()
+                .position(|l| {
+                    matches!(
+                        l,
+                        ReaderLineKind::Text(runs)
+                            if runs == &vec![(t1_str.clone(), ReaderRunStyle::Timestamp)]
+                    )
+                })
+                .expect("Turn 1 timestamp present");
+            let ts2_idx = doc
+                .lines
+                .iter()
+                .position(|l| {
+                    matches!(
+                        l,
+                        ReaderLineKind::Text(runs)
+                            if runs == &vec![(t2_str.clone(), ReaderRunStyle::Timestamp)]
+                    )
+                })
+                .expect("Turn 2 tail fallback timestamp present");
+            assert_eq!(line_text(&doc.lines[ts1_idx - 1]), "Answer one.");
+            assert_eq!(line_text(&doc.lines[ts2_idx - 1]), "Answer two.");
+            assert_ne!(doc.anchor_line, ts2_idx);
+            assert_eq!(line_text(&doc.lines[doc.anchor_line]), "Answer two.");
+        }
+
+        // Unanswered final prompt must NOT receive tail fallback timestamp.
+        let unanswered = "> First ask\nAnswer one.\n> Unanswered?\n";
+        let only_latest = vec![crate::timestamps::ReplyTimestampEntry {
+            turn: 2,
+            completed_at_secs: base_secs + 120,
+            anchor_lines: vec!["unmatched".to_string()],
+        }];
+        let doc_unanswered = build_reader_doc_from_text_with_timestamps(
+            unanswered,
+            "codex",
+            true,
+            true,
+            None,
+            &only_latest,
+            true,
+            base_secs + 180,
+            0,
+        );
+        assert!(!doc_unanswered.lines.iter().any(|l| matches!(
+            l,
+            ReaderLineKind::Text(runs) if runs.iter().any(|(_, st)| *st == ReaderRunStyle::Timestamp)
+        )));
     }
 }

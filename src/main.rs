@@ -2,6 +2,7 @@ mod core;
 mod keys;
 mod model;
 mod reader;
+mod timestamps;
 mod ui;
 mod usage;
 #[cfg(test)]
@@ -16,14 +17,17 @@ use crate::keys::{
     Action, FileConfig,
 };
 use crate::model::{AgentState, EventDisposition, World};
+use crate::timestamps::{
+    compute_vt_timestamp_overlays, format_reply_timestamp, format_reply_timestamp_short,
+    ReplyTimestampEntry, ReplyTimestampStore,
+};
 #[cfg(test)]
 use crate::ui::{capture_eink_screen_snapshot, capture_eink_screen_snapshot_with_color_and_fence};
 use crate::ui::{
-    capture_eink_screen_snapshot_with_color_fence_and_row_offset, collect_fuzzy_items,
-    collect_overview_items, compute_terminal_rect, find_hit_target, is_active_tab_agent,
-    is_in_rect, is_on_dpad_disc, overview_selection_after_query_change,
-    overview_selection_for_index, reader_body_metrics, reader_initial_scroll,
-    render_ui_full_with_eink_color_fence_and_row_offset, resolve_dpad_disc_rect,
+    capture_eink_screen_snapshot_with_timestamps, collect_fuzzy_items, collect_overview_items,
+    compute_terminal_rect, find_hit_target, is_active_tab_agent, is_in_rect, is_on_dpad_disc,
+    overview_selection_after_query_change, overview_selection_for_index, reader_body_metrics,
+    reader_initial_scroll, render_ui_with_timestamps, resolve_dpad_disc_rect,
     resolve_fuzzy_selection, resolve_mod_cross_rect, resolve_overview_selection,
     scan_viewport_initial_code_fence, vt_live_row_start, EinkScreenSnapshot, HitRegion, HitTarget,
     Modal, OverviewItem, OverviewSelection, PromptKind, TerminalSelection,
@@ -2141,7 +2145,52 @@ fn move_reader_scroll(modal: &mut Modal, term_rect: Rect, mv: ReaderScrollMove) 
     changed
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_reader_doc_for_terminal(
+    world: &World,
+    terminal_addr: Option<&str>,
+    raw_text: &str,
+    title: &str,
+    is_agent: bool,
+    clean_mode: bool,
+    source_note: Option<String>,
+    reply_timestamps: Option<&ReplyTimestampStore>,
+) -> crate::reader::ReaderDoc {
+    if is_agent {
+        if let (Some(store), Some(addr)) = (reply_timestamps, terminal_addr) {
+            let entries = store.entries_for(addr);
+            if !entries.is_empty() {
+                let allow_tail_fallback = world.terminals.get(addr).is_some_and(|i| {
+                    !matches!(i.agent_state(), AgentState::Working | AgentState::Blocked)
+                });
+                return crate::reader::build_reader_doc_from_text_with_timestamps(
+                    raw_text,
+                    title,
+                    true,
+                    clean_mode,
+                    source_note,
+                    entries,
+                    allow_tail_fallback,
+                    crate::usage::now_unix_secs(),
+                    crate::usage::local_utc_offset_secs(),
+                );
+            }
+        }
+    }
+    crate::reader::build_reader_doc_from_text(raw_text, title, is_agent, clean_mode, source_note)
+}
+
+#[cfg(test)]
 fn toggle_reader_clean_mode(modal: &mut Modal, term_rect: Rect) -> bool {
+    toggle_reader_clean_mode_with_timestamps(None, modal, term_rect, None)
+}
+
+fn toggle_reader_clean_mode_with_timestamps(
+    world: Option<&World>,
+    modal: &mut Modal,
+    term_rect: Rect,
+    reply_timestamps: Option<&ReplyTimestampStore>,
+) -> bool {
     let Modal::Reader {
         ref mut doc,
         ref mut scroll,
@@ -2155,18 +2204,42 @@ fn toggle_reader_clean_mode(modal: &mut Modal, term_rect: Rect) -> bool {
         return false;
     }
     let next_clean = !doc.clean_mode;
-    *doc = crate::reader::build_reader_doc_from_text(
-        raw_text,
-        &doc.title,
-        true,
-        next_clean,
-        source_note.clone(),
-    );
+    *doc = if let Some(w) = world {
+        build_reader_doc_for_terminal(
+            w,
+            w.active_terminal_address_ref(),
+            raw_text,
+            &doc.title,
+            true,
+            next_clean,
+            source_note.clone(),
+            reply_timestamps,
+        )
+    } else {
+        crate::reader::build_reader_doc_from_text(
+            raw_text,
+            &doc.title,
+            true,
+            next_clean,
+            source_note.clone(),
+        )
+    };
     (*scroll, _) = reader_initial_scroll(doc, term_rect);
     true
 }
 
+#[cfg(test)]
 fn handle_reader_mouse_hit(target: HitTarget, modal: &mut Modal, term_rect: Rect) -> (bool, bool) {
+    handle_reader_mouse_hit_with_timestamps(None, target, modal, term_rect, None)
+}
+
+fn handle_reader_mouse_hit_with_timestamps(
+    world: Option<&World>,
+    target: HitTarget,
+    modal: &mut Modal,
+    term_rect: Rect,
+    reply_timestamps: Option<&ReplyTimestampStore>,
+) -> (bool, bool) {
     let step = reader_page_step(term_rect) as isize;
     let moved = match target {
         HitTarget::ReaderPageUp => Some(move_reader_scroll(
@@ -2185,7 +2258,10 @@ fn handle_reader_mouse_hit(target: HitTarget, modal: &mut Modal, term_rect: Rect
             ReaderScrollMove::Latest,
         )),
         HitTarget::ReaderToggleClean => {
-            return (true, toggle_reader_clean_mode(modal, term_rect));
+            return (
+                true,
+                toggle_reader_clean_mode_with_timestamps(world, modal, term_rect, reply_timestamps),
+            );
         }
         _ => None,
     };
@@ -2401,6 +2477,7 @@ fn reader_tab_meta(world: &World, addr: Option<&str>) -> (String, bool) {
     (title, is_agent)
 }
 
+#[cfg(test)]
 fn build_reader_modal_state(
     core: &CoreClient,
     world: &World,
@@ -2408,6 +2485,26 @@ fn build_reader_modal_state(
     term_rect: Rect,
     clean_mode: bool,
     pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
+) -> Modal {
+    build_reader_modal_state_with_timestamps(
+        core,
+        world,
+        attached,
+        term_rect,
+        clean_mode,
+        pending_reader_rpc,
+        None,
+    )
+}
+
+fn build_reader_modal_state_with_timestamps(
+    core: &CoreClient,
+    world: &World,
+    attached: Option<&AttachedTerminal>,
+    term_rect: Rect,
+    clean_mode: bool,
+    pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
+    reply_timestamps: Option<&ReplyTimestampStore>,
 ) -> Modal {
     let active_addr = world.active_terminal_address();
     let (tab_title, is_agent) = reader_tab_meta(world, active_addr.as_deref());
@@ -2428,7 +2525,7 @@ fn build_reader_modal_state(
         .and_then(|addr| core.request_terminal_read(addr, reader_line_budget(is_agent)));
     if let Some(slot) = pending_reader_rpc {
         let next = dispatched_id
-            .zip(active_addr)
+            .zip(active_addr.clone())
             .map(|(request_id, terminal)| PendingReaderRpc {
                 request_id,
                 terminal,
@@ -2438,12 +2535,15 @@ fn build_reader_modal_state(
         set_pending_reader_rpc(core, slot, next);
     }
     let source_note = dispatched_id.map(|_| "syncing…".to_string());
-    let doc = crate::reader::build_reader_doc_from_text(
+    let doc = build_reader_doc_for_terminal(
+        world,
+        active_addr.as_deref(),
         &raw_text,
         &tab_title,
         is_agent,
         clean_mode,
         source_note.clone(),
+        reply_timestamps,
     );
     let (scroll, _) = reader_initial_scroll(&doc, term_rect);
     Modal::Reader {
@@ -2454,6 +2554,7 @@ fn build_reader_modal_state(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn apply_terminal_read_message(
     request_id: u64,
@@ -2464,6 +2565,31 @@ fn apply_terminal_read_message(
     term_rect: Rect,
     pending_reader_rpc: &mut Option<PendingReaderRpc>,
     dirty: &mut bool,
+) {
+    apply_terminal_read_message_with_timestamps(
+        request_id,
+        terminal,
+        result,
+        world,
+        modal,
+        term_rect,
+        pending_reader_rpc,
+        dirty,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_terminal_read_message_with_timestamps(
+    request_id: u64,
+    terminal: &str,
+    result: std::result::Result<crate::core::TerminalReadResult, String>,
+    world: &World,
+    modal: &mut Modal,
+    term_rect: Rect,
+    pending_reader_rpc: &mut Option<PendingReaderRpc>,
+    dirty: &mut bool,
+    reply_timestamps: Option<&ReplyTimestampStore>,
 ) {
     let matches_pending = pending_reader_rpc
         .as_ref()
@@ -2490,12 +2616,15 @@ fn apply_terminal_read_message(
             let clean_mode = doc.clean_mode;
             let (tab_title, is_agent) = reader_tab_meta(world, Some(terminal));
             let note = format_read_source_note(&res);
-            *doc = crate::reader::build_reader_doc_from_text(
+            *doc = build_reader_doc_for_terminal(
+                world,
+                Some(terminal),
                 &res.text,
                 &tab_title,
                 is_agent,
                 clean_mode,
                 note.clone(),
+                reply_timestamps,
             );
             *raw_text = res.text;
             *source_note = note;
@@ -3256,8 +3385,45 @@ fn encode_wheel_for_terminal(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn execute_action_full(
+    action: Action,
+    core: &CoreClient,
+    world: &mut World,
+    attached: Option<&AttachedTerminal>,
+    prefix_spec: &str,
+    sidebar_open: &mut bool,
+    scrollback_offset: &mut usize,
+    modal: &mut Modal,
+    term_rect: Rect,
+    reader_rect: Rect,
+    eink_mode: &mut bool,
+    eink_color: &mut bool,
+    force_clear: &mut bool,
+    pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
+) -> Result<bool> {
+    execute_action_full_with_timestamps(
+        action,
+        core,
+        world,
+        attached,
+        prefix_spec,
+        sidebar_open,
+        scrollback_offset,
+        modal,
+        term_rect,
+        reader_rect,
+        eink_mode,
+        eink_color,
+        force_clear,
+        pending_reader_rpc,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_action_full_with_timestamps(
     action: Action,
     core: &CoreClient,
     world: &mut World,
@@ -3272,6 +3438,7 @@ fn execute_action_full(
     eink_color: &mut bool,
     force_clear: &mut bool,
     pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
+    reply_timestamps: Option<&ReplyTimestampStore>,
 ) -> Result<bool> {
     match action {
         Action::Detach => return Ok(true),
@@ -3402,13 +3569,14 @@ fn execute_action_full(
                     set_pending_reader_rpc(core, slot, None);
                 }
             } else {
-                *modal = build_reader_modal_state(
+                *modal = build_reader_modal_state_with_timestamps(
                     core,
                     world,
                     attached,
                     reader_rect,
                     true,
                     pending_reader_rpc,
+                    reply_timestamps,
                 );
             }
         }
@@ -4472,6 +4640,7 @@ fn promote_due_pty_dirty(
     );
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn promote_due_pty_dirty_with_color(
     eink_mode: bool,
@@ -4491,6 +4660,53 @@ fn promote_due_pty_dirty_with_color(
     selection: &Option<TerminalSelection>,
     force_clear: bool,
 ) {
+    promote_due_pty_dirty_with_timestamps(
+        eink_mode,
+        eink_color,
+        eink_interval,
+        now,
+        pty_dirty,
+        pty_pacer,
+        dirty,
+        last_draw_at,
+        last_eink_snap,
+        active_addr,
+        attached_map,
+        term_rect,
+        scrollback_offset,
+        modal,
+        selection,
+        force_clear,
+        false,
+        &[],
+        0,
+        0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn promote_due_pty_dirty_with_timestamps(
+    eink_mode: bool,
+    eink_color: bool,
+    eink_interval: Duration,
+    now: Instant,
+    pty_dirty: &mut bool,
+    pty_pacer: &mut PtyOutputPacer,
+    dirty: &mut bool,
+    last_draw_at: &mut Option<Instant>,
+    last_eink_snap: &Option<(String, EinkScreenSnapshot)>,
+    active_addr: Option<&str>,
+    attached_map: &mut BTreeMap<String, AttachedTerminal>,
+    term_rect: Rect,
+    scrollback_offset: &mut usize,
+    modal: &Modal,
+    selection: &Option<TerminalSelection>,
+    force_clear: bool,
+    is_active_agent: bool,
+    active_ts_entries: &[ReplyTimestampEntry],
+    now_secs: u64,
+    utc_offset_secs: i64,
+) {
     if *dirty || matches!(modal, Modal::Reader { .. }) {
         return;
     }
@@ -4508,13 +4724,32 @@ fn promote_due_pty_dirty_with_color(
                 att.apply_scrollback_and_viewport_row_start(term_rect.height, scrollback_offset);
             let vt_sb = att.parser.screen().scrollback();
             let initial_in_code_fence = att.viewport_initial_code_fence(vt_sb);
-            let snap = capture_eink_screen_snapshot_with_color_fence_and_row_offset(
+            let ts_overlays = (is_active_agent && !active_ts_entries.is_empty())
+                .then(|| {
+                    let scr = att.parser.screen();
+                    let (scr_rows_nz, scr_cols_nz) = scr.size();
+                    let rows = term_rect.height.min(scr_rows_nz.get());
+                    let cols = term_rect.width.min(scr_cols_nz.get());
+                    compute_vt_timestamp_overlays(
+                        scr,
+                        row_start,
+                        rows,
+                        cols,
+                        *scrollback_offset,
+                        active_ts_entries,
+                        now_secs,
+                        utc_offset_secs,
+                    )
+                })
+                .flatten();
+            let snap = capture_eink_screen_snapshot_with_timestamps(
                 att.parser.screen(),
                 term_rect,
                 *scrollback_offset,
                 eink_color,
                 initial_in_code_fence,
                 row_start,
+                ts_overlays.as_deref(),
             );
             if last_eink_snap
                 .as_ref()
@@ -4668,6 +4903,8 @@ fn run_app_loop(
     let mut prev_term_rect = Rect::default();
     let mut pending_credits: Vec<(u32, u32)> = Vec::with_capacity(8);
     let mut pending_credit_bytes: usize = 0;
+    let mut reply_timestamps = ReplyTimestampStore::load_default();
+    reply_timestamps.seed_from_world(world);
 
     loop {
         if world.should_exit_when_empty() {
@@ -4838,7 +5075,29 @@ fn run_app_loop(
             .and_then(|a| attached_map.get(a))
             .map(|att| att.channel);
 
-        promote_due_pty_dirty_with_color(
+        let now_secs_pre = crate::usage::now_unix_secs();
+        let utc_offset_pre = crate::usage::local_utc_offset_secs();
+        if reply_timestamps.observe_world(
+            world,
+            |addr, cb| {
+                if let Some(att) = attached_map.get_mut(addr) {
+                    cb(att.parser.screen_mut(), att.vt_seq);
+                }
+            },
+            active_addr.as_deref(),
+            core.last_pty_input().map(|i| i.seq),
+            Instant::now(),
+            now_secs_pre,
+        ) {
+            dirty = true;
+        }
+        let pre_is_agent = is_active_tab_agent(world);
+        let pre_ts_entries = active_addr
+            .as_deref()
+            .map(|a| reply_timestamps.entries_for(a))
+            .unwrap_or(&[]);
+
+        promote_due_pty_dirty_with_timestamps(
             eink_mode,
             eink_color,
             eink_interval,
@@ -4855,6 +5114,10 @@ fn run_app_loop(
             &modal,
             &selection,
             force_clear,
+            pre_is_agent,
+            pre_ts_entries,
+            now_secs_pre,
+            utc_offset_pre,
         );
 
         // When completely idle, block on the unified `AppEvent` channel with zero polling.
@@ -5096,7 +5359,7 @@ fn run_app_loop(
                         terminal,
                         result,
                     } => {
-                        apply_terminal_read_message(
+                        apply_terminal_read_message_with_timestamps(
                             request_id,
                             &terminal,
                             result,
@@ -5105,6 +5368,7 @@ fn run_app_loop(
                             area,
                             &mut pending_reader_rpc,
                             &mut dirty,
+                            Some(&reply_timestamps),
                         );
                     }
                     CoreMessage::Event(ev) => match world.apply_core_event(&ev) {
@@ -5270,7 +5534,13 @@ fn run_app_loop(
                                                     | HitTarget::ReaderToggleClean
                                             );
                                             let (_, changed) =
-                                                handle_reader_mouse_hit(target, &mut modal, area);
+                                                handle_reader_mouse_hit_with_timestamps(
+                                                    Some(world),
+                                                    target,
+                                                    &mut modal,
+                                                    area,
+                                                    Some(&reply_timestamps),
+                                                );
                                             if changed {
                                                 set_reader_user_scrolled(
                                                     &mut pending_reader_rpc,
@@ -5327,7 +5597,7 @@ fn run_app_loop(
                                             alt_active = false;
                                             let prev_eink = (eink_mode, eink_color);
                                             let mut action_force_clear = false;
-                                            if execute_action_full(
+                                            if execute_action_full_with_timestamps(
                                                 act,
                                                 core,
                                                 world,
@@ -5342,6 +5612,7 @@ fn run_app_loop(
                                                 &mut eink_color,
                                                 &mut action_force_clear,
                                                 Some(&mut pending_reader_rpc),
+                                                Some(&reply_timestamps),
                                             )? {
                                                 flush_credits(
                                                     core,
@@ -5497,7 +5768,7 @@ fn run_app_loop(
                                         HitTarget::SendKey(kev) => {
                                             let prev_eink = (eink_mode, eink_color);
                                             let mut action_force_clear = false;
-                                            match handle_key_event_full(
+                                            match handle_key_event_full_with_timestamps(
                                                 kev,
                                                 core,
                                                 world,
@@ -5515,6 +5786,7 @@ fn run_app_loop(
                                                 &mut eink_color,
                                                 &mut action_force_clear,
                                                 Some(&mut pending_reader_rpc),
+                                                Some(&reply_timestamps),
                                             )? {
                                                 KeyOutcome::Quit => {
                                                     flush_credits(
@@ -5745,7 +6017,7 @@ fn run_app_loop(
                                             Some(HitTarget::SendKey(kev)) => {
                                                 let prev_eink = (eink_mode, eink_color);
                                                 let mut action_force_clear = false;
-                                                match handle_key_event_full(
+                                                match handle_key_event_full_with_timestamps(
                                                     kev,
                                                     core,
                                                     world,
@@ -5763,6 +6035,7 @@ fn run_app_loop(
                                                     &mut eink_color,
                                                     &mut action_force_clear,
                                                     Some(&mut pending_reader_rpc),
+                                                    Some(&reply_timestamps),
                                                 )? {
                                                     KeyOutcome::Quit => {
                                                         flush_credits(
@@ -6210,7 +6483,7 @@ fn run_app_loop(
                             }
                             let prev_eink = (eink_mode, eink_color);
                             let mut action_force_clear = false;
-                            match handle_key_event_full(
+                            match handle_key_event_full_with_timestamps(
                                 kev,
                                 core,
                                 world,
@@ -6228,6 +6501,7 @@ fn run_app_loop(
                                 &mut eink_color,
                                 &mut action_force_clear,
                                 Some(&mut pending_reader_rpc),
+                                Some(&reply_timestamps),
                             )? {
                                 KeyOutcome::Quit => {
                                     flush_credits(
@@ -6440,7 +6714,29 @@ fn run_app_loop(
             dirty = true;
         }
 
-        promote_due_pty_dirty_with_color(
+        let now_secs_pre = crate::usage::now_unix_secs();
+        let utc_offset_pre = crate::usage::local_utc_offset_secs();
+        if reply_timestamps.observe_world(
+            world,
+            |addr, cb| {
+                if let Some(att) = attached_map.get_mut(addr) {
+                    cb(att.parser.screen_mut(), att.vt_seq);
+                }
+            },
+            active_addr.as_deref(),
+            core.last_pty_input().map(|i| i.seq),
+            Instant::now(),
+            now_secs_pre,
+        ) {
+            dirty = true;
+        }
+        let pre_is_agent = is_active_tab_agent(world);
+        let pre_ts_entries = active_addr
+            .as_deref()
+            .map(|a| reply_timestamps.entries_for(a))
+            .unwrap_or(&[]);
+
+        promote_due_pty_dirty_with_timestamps(
             eink_mode,
             eink_color,
             eink_interval,
@@ -6457,6 +6753,10 @@ fn run_app_loop(
             &modal,
             &selection,
             force_clear,
+            pre_is_agent,
+            pre_ts_entries,
+            now_secs_pre,
+            utc_offset_pre,
         );
 
         let cur_agent = active_addr
@@ -6510,6 +6810,45 @@ fn run_app_loop(
             let copied_flash = copied_until.is_some();
             let mod_dragging = dpad_drag.as_ref().is_some_and(|d| d.is_mod && d.moved);
             let dpad_dragging = dpad_drag.as_ref().is_some_and(|d| !d.is_mod && d.moved);
+            let timestamp_overlays = if pre_is_agent
+                && !pre_ts_entries.is_empty()
+                && !matches!(modal, Modal::TabOverview { .. } | Modal::Reader { .. })
+            {
+                scr_ref.and_then(|scr| {
+                    let (scr_rows_nz, scr_cols_nz) = scr.size();
+                    let rows = term_rect.height.min(scr_rows_nz.get());
+                    let cols = term_rect.width.min(scr_cols_nz.get());
+                    compute_vt_timestamp_overlays(
+                        scr,
+                        effective_row_start,
+                        rows,
+                        cols,
+                        scrollback_offset,
+                        pre_ts_entries,
+                        now_secs_pre,
+                        utc_offset_pre,
+                    )
+                })
+            } else {
+                None
+            };
+            let last_reply_pair = if pre_is_agent {
+                active_addr
+                    .as_deref()
+                    .and_then(|a| reply_timestamps.latest_for(a))
+                    .map(|entry| {
+                        (
+                            format_reply_timestamp(
+                                entry.completed_at_secs,
+                                now_secs_pre,
+                                utc_offset_pre,
+                            ),
+                            format_reply_timestamp_short(entry.completed_at_secs, utc_offset_pre),
+                        )
+                    })
+            } else {
+                None
+            };
             queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
             if force_clear {
                 terminal.clear()?;
@@ -6518,7 +6857,7 @@ fn run_app_loop(
             let mut geom_eink_snapshot = None;
             let mut geom_hidden_cursor_pos = None;
             terminal.draw(|f| {
-                let geom = render_ui_full_with_eink_color_fence_and_row_offset(
+                let geom = render_ui_with_timestamps(
                     f,
                     world,
                     scr_ref,
@@ -6541,6 +6880,10 @@ fn run_app_loop(
                     eink_color,
                     initial_in_code_fence,
                     effective_row_start,
+                    timestamp_overlays.as_deref(),
+                    last_reply_pair
+                        .as_ref()
+                        .map(|(full, short)| (full.as_str(), short.as_str())),
                 );
                 last_hits = geom.hits;
                 last_mod_rect = geom.mod_rect;
@@ -6571,7 +6914,7 @@ fn run_app_loop(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_shortcut_in_tab_overview(
+fn handle_shortcut_in_tab_overview_with_timestamps(
     action: Action,
     core: &CoreClient,
     world: &mut World,
@@ -6586,6 +6929,7 @@ fn handle_shortcut_in_tab_overview(
     eink_color: &mut bool,
     force_clear: &mut bool,
     mut pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
+    reply_timestamps: Option<&ReplyTimestampStore>,
 ) -> Result<KeyOutcome> {
     match action {
         Action::Detach => {
@@ -6603,7 +6947,7 @@ fn handle_shortcut_in_tab_overview(
         Action::SelectTab(idx) => {
             if world.active_space().is_some_and(|s| idx < s.tabs.len()) {
                 *modal = Modal::None;
-                if execute_action_full(
+                if execute_action_full_with_timestamps(
                     Action::SelectTab(idx),
                     core,
                     world,
@@ -6618,6 +6962,7 @@ fn handle_shortcut_in_tab_overview(
                     eink_color,
                     force_clear,
                     pending_reader_rpc.as_deref_mut(),
+                    reply_timestamps,
                 )? {
                     return Ok(KeyOutcome::Quit);
                 }
@@ -6635,7 +6980,7 @@ fn handle_shortcut_in_tab_overview(
             ) {
                 *modal = Modal::None;
             }
-            if execute_action_full(
+            if execute_action_full_with_timestamps(
                 other,
                 core,
                 world,
@@ -6650,6 +6995,7 @@ fn handle_shortcut_in_tab_overview(
                 eink_color,
                 force_clear,
                 pending_reader_rpc,
+                reply_timestamps,
             )? {
                 return Ok(KeyOutcome::Quit);
             }
@@ -6737,8 +7083,51 @@ fn handle_key_event_with_eink(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn handle_key_event_full(
+    kev: KeyEvent,
+    core: &CoreClient,
+    world: &mut World,
+    attached: Option<&AttachedTerminal>,
+    prefix_spec: &str,
+    sidebar_open: &mut bool,
+    prefix_active: &mut bool,
+    ctrl_active: &mut bool,
+    alt_active: &mut bool,
+    scrollback_offset: &mut usize,
+    modal: &mut Modal,
+    term_rect: Rect,
+    reader_rect: Rect,
+    eink_mode: &mut bool,
+    eink_color: &mut bool,
+    force_clear: &mut bool,
+    pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
+) -> Result<KeyOutcome> {
+    handle_key_event_full_with_timestamps(
+        kev,
+        core,
+        world,
+        attached,
+        prefix_spec,
+        sidebar_open,
+        prefix_active,
+        ctrl_active,
+        alt_active,
+        scrollback_offset,
+        modal,
+        term_rect,
+        reader_rect,
+        eink_mode,
+        eink_color,
+        force_clear,
+        pending_reader_rpc,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_key_event_full_with_timestamps(
     mut kev: KeyEvent,
     core: &CoreClient,
     world: &mut World,
@@ -6756,6 +7145,7 @@ fn handle_key_event_full(
     eink_color: &mut bool,
     force_clear: &mut bool,
     mut pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
+    reply_timestamps: Option<&ReplyTimestampStore>,
 ) -> Result<KeyOutcome> {
     let mut ui_changed = false;
     if *ctrl_active {
@@ -6898,7 +7288,7 @@ fn handle_key_event_full(
         *prefix_active = false;
         if let Some(action) = match_prefix_action(&kev, prefix_spec) {
             if matches!(modal, Modal::TabOverview { .. }) {
-                return handle_shortcut_in_tab_overview(
+                return handle_shortcut_in_tab_overview_with_timestamps(
                     action,
                     core,
                     world,
@@ -6913,6 +7303,7 @@ fn handle_key_event_full(
                     eink_color,
                     force_clear,
                     pending_reader_rpc,
+                    reply_timestamps,
                 );
             }
             if matches!(modal, Modal::SpaceMenu | Modal::Help) {
@@ -6949,7 +7340,7 @@ fn handle_key_event_full(
                     }
                 }
             }
-            if execute_action_full(
+            if execute_action_full_with_timestamps(
                 action,
                 core,
                 world,
@@ -6964,6 +7355,7 @@ fn handle_key_event_full(
                 eink_color,
                 force_clear,
                 pending_reader_rpc,
+                reply_timestamps,
             )? {
                 return Ok(KeyOutcome::Quit);
             }
@@ -7029,7 +7421,7 @@ fn handle_key_event_full(
         }
         Modal::TabOverview { .. } if match_direct_action(&kev).is_some() => {
             if let Some(action) = match_direct_action(&kev) {
-                return handle_shortcut_in_tab_overview(
+                return handle_shortcut_in_tab_overview_with_timestamps(
                     action,
                     core,
                     world,
@@ -7044,6 +7436,7 @@ fn handle_key_event_full(
                     eink_color,
                     force_clear,
                     pending_reader_rpc,
+                    reply_timestamps,
                 );
             }
             return Ok(KeyOutcome::UiChanged);
@@ -7155,7 +7548,7 @@ fn handle_key_event_full(
                 if let Some(slot) = pending_reader_rpc.as_deref_mut() {
                     set_pending_reader_rpc(core, slot, None);
                 }
-                if execute_action_full(
+                if execute_action_full_with_timestamps(
                     action,
                     core,
                     world,
@@ -7170,6 +7563,7 @@ fn handle_key_event_full(
                     eink_color,
                     force_clear,
                     pending_reader_rpc,
+                    reply_timestamps,
                 )? {
                     return Ok(KeyOutcome::Quit);
                 }
@@ -7231,7 +7625,12 @@ fn handle_key_event_full(
                     }
                 }
                 KeyCode::Tab | KeyCode::Char('f' | 'c') if no_ctrl_alt => {
-                    if toggle_reader_clean_mode(modal, reader_rect) {
+                    if toggle_reader_clean_mode_with_timestamps(
+                        Some(world),
+                        modal,
+                        reader_rect,
+                        reply_timestamps,
+                    ) {
                         if let Some(slot) = pending_reader_rpc {
                             set_reader_user_scrolled(slot, false);
                         }
@@ -7242,13 +7641,14 @@ fn handle_key_event_full(
                         Modal::Reader { ref doc, .. } => doc.clean_mode,
                         _ => true,
                     };
-                    *modal = build_reader_modal_state(
+                    *modal = build_reader_modal_state_with_timestamps(
                         core,
                         world,
                         attached,
                         reader_rect,
                         clean_mode,
                         pending_reader_rpc,
+                        reply_timestamps,
                     );
                 }
                 _ => {}
@@ -7260,7 +7660,7 @@ fn handle_key_event_full(
 
     // 5. Direct global shortcuts (`Alt+Left/Right/Up/Down/1..9`, `Ctrl+\`)
     if let Some(action) = match_direct_action(&kev) {
-        if execute_action_full(
+        if execute_action_full_with_timestamps(
             action,
             core,
             world,
@@ -7275,6 +7675,7 @@ fn handle_key_event_full(
             eink_color,
             force_clear,
             pending_reader_rpc,
+            reply_timestamps,
         )? {
             return Ok(KeyOutcome::Quit);
         }

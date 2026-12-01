@@ -468,7 +468,7 @@ pub fn format_steps_compact(steps: u64) -> String {
     }
 }
 
-fn now_unix_secs() -> u64 {
+pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -611,7 +611,7 @@ where
     }
 }
 
-fn local_utc_offset_secs() -> i64 {
+pub(crate) fn local_utc_offset_secs() -> i64 {
     static OFFSET: OnceLock<i64> = OnceLock::new();
     *OFFSET.get_or_init(|| {
         let Some(s) = run_command_stdout_with_timeout("date", ["+%z"], Duration::from_secs(2))
