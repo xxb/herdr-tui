@@ -5,7 +5,7 @@
 //! `$XDG_CACHE_HOME/herdr-tui/reply-timestamps.json`. Never reads agent credentials, never
 //! modifies agent logs/files, and never makes network requests.
 
-use crate::model::{AgentState, World};
+use crate::model::{AgentState, TerminalInfo, World};
 use crate::reader::{
     is_agent_user_prompt, is_box_or_rule_line, is_elapsed_summary_row, is_trailing_chrome_text,
 };
@@ -613,9 +613,29 @@ impl ReplyTimestampStore {
         self.entries.get(&key).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    pub fn latest_for(&self, addr: &str) -> Option<&ReplyTimestampEntry> {
+    fn latest_for(&self, addr: &str) -> Option<&ReplyTimestampEntry> {
         let key = self.cache_key(addr);
         self.entries.get(&key).and_then(|v| v.last())
+    }
+
+    /// Return the latest recorded timestamp only when it still corresponds to `info`'s current turn.
+    ///
+    /// This prevents stale pre-disconnect cache entries (including persisted `turn == 0` entries
+    /// from an older run or earlier turns that rolled out of the Clean-mode Reader window) from
+    /// silently attaching to newer unobserved replies via tail fallback or the bottom status bar.
+    pub fn latest_for_current_turn(
+        &self,
+        addr: &str,
+        info: &TerminalInfo,
+    ) -> Option<&ReplyTimestampEntry> {
+        let latest = self.latest_for(addr)?;
+        if info.turn > 0 {
+            let matches_current = latest.turn == info.turn
+                || (latest.turn == 0 && self.provisional_turn.get(addr) == Some(&info.turn));
+            matches_current.then_some(latest)
+        } else {
+            (self.provisional_turn.get(addr) == Some(&0)).then_some(latest)
+        }
     }
 
     /// Observes passive state transitions in `world` and captures/refines response tail anchors
@@ -1497,6 +1517,110 @@ mod tests {
             reloaded_other.entries_for("t1")[0].anchor_lines,
             vec!["Answer B.".to_string()]
         );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn latest_for_current_turn_guards_against_stale_or_reconnected_turns() {
+        let now = crate::usage::now_unix_secs();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "herdr-tui-latest-turn-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let cache_path = tmp_dir.join("reply-timestamps.json");
+
+        // Case 1: active in-process turn == 0 completion + disk reload mismatch.
+        let mut world = World::default();
+        world.terminals.insert(
+            "t1".to_string(),
+            TerminalInfo {
+                address: "t1".to_string(),
+                status_app: Some("codex".to_string()),
+                status_word: Some("working".to_string()),
+                turn: 0,
+                ..Default::default()
+            },
+        );
+        // Case 2: exact turn > 0 completion + stale turn advance after reconnect.
+        world.terminals.insert(
+            "t2".to_string(),
+            TerminalInfo {
+                address: "t2".to_string(),
+                status_app: Some("codex".to_string()),
+                status_word: Some("working".to_string()),
+                turn: 4,
+                ..Default::default()
+            },
+        );
+
+        let mut store = ReplyTimestampStore::load_from_path(Some(cache_path.clone()));
+        store.seed_from_world(&world);
+
+        let mut p1 = vt100::Parser::new(
+            std::num::NonZeroU16::new(10).unwrap(),
+            std::num::NonZeroU16::new(80).unwrap(),
+            0,
+        );
+        p1.process(b"\xe2\x80\xba Question\r\n\r\nProvisional answer.\r\n\r\n");
+        let mut p2 = vt100::Parser::new(
+            std::num::NonZeroU16::new(10).unwrap(),
+            std::num::NonZeroU16::new(80).unwrap(),
+            0,
+        );
+        p2.process(b"\xe2\x80\xba Q5\r\n\r\nTurn five answer.\r\n\r\n");
+
+        world.terminals.get_mut("t1").unwrap().status_word = Some("idle".to_string());
+        world.terminals.get_mut("t2").unwrap().status_word = Some("idle".to_string());
+        world.terminals.get_mut("t2").unwrap().turn = 5;
+
+        let t_now = Instant::now();
+        assert!(store.observe_world(
+            &world,
+            |addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| match addr {
+                "t1" => cb(p1.screen_mut(), 1),
+                "t2" => cb(p2.screen_mut(), 1),
+                _ => {}
+            },
+            Some("t1"),
+            None,
+            t_now,
+            now,
+        ));
+
+        // Live provisional completion at turn == 0 matches turn == 0.
+        let t1_turn0 = world.terminals["t1"].clone();
+        assert!(store.latest_for_current_turn("t1", &t1_turn0).is_some());
+
+        // Live provisional turn == 0 completion upgraded to provisional info.turn > 0 matches info.turn.
+        store.provisional_turn.insert("t1".to_string(), 2);
+        let mut t1_turn2 = t1_turn0.clone();
+        t1_turn2.turn = 2;
+        assert!(store.latest_for_current_turn("t1", &t1_turn2).is_some());
+        let mut t1_turn3 = t1_turn0.clone();
+        t1_turn3.turn = 3;
+        assert!(store.latest_for_current_turn("t1", &t1_turn3).is_none());
+
+        // Exact turn > 0 match works both live and after disk reload.
+        let t2_turn5 = world.terminals["t2"].clone();
+        assert!(store.latest_for_current_turn("t2", &t2_turn5).is_some());
+
+        let reloaded = ReplyTimestampStore::load_from_path(Some(cache_path));
+        assert_eq!(reloaded.entries_for("t1")[0].turn, 0);
+        // Persisted turn == 0 entry after reconnect has no in-process provisional_turn -> None.
+        assert!(reloaded.latest_for_current_turn("t1", &t1_turn0).is_none());
+        assert!(reloaded.latest_for_current_turn("t1", &t1_turn2).is_none());
+        // Persisted turn == 5 entry matches turn == 5, but NOT newer unobserved turn == 6.
+        assert!(reloaded.latest_for_current_turn("t2", &t2_turn5).is_some());
+        let mut t2_turn6 = t2_turn5;
+        t2_turn6.turn = 6;
+        assert!(reloaded.latest_for_current_turn("t2", &t2_turn6).is_none());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

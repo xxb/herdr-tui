@@ -2162,6 +2162,7 @@ fn build_reader_doc_for_terminal(
             if !entries.is_empty() {
                 let allow_tail_fallback = world.terminals.get(addr).is_some_and(|i| {
                     !matches!(i.agent_state(), AgentState::Working | AgentState::Blocked)
+                        && store.latest_for_current_turn(addr, i).is_some()
                 });
                 return crate::reader::build_reader_doc_from_text_with_timestamps(
                     raw_text,
@@ -6836,7 +6837,12 @@ fn run_app_loop(
             let last_reply_pair = if pre_is_agent {
                 active_addr
                     .as_deref()
-                    .and_then(|a| reply_timestamps.latest_for(a))
+                    .and_then(|a| {
+                        world
+                            .terminals
+                            .get(a)
+                            .and_then(|info| reply_timestamps.latest_for_current_turn(a, info))
+                    })
                     .map(|entry| {
                         (
                             format_reply_timestamp(
@@ -13706,5 +13712,90 @@ mod tests {
             (80, 22)
         );
         assert!(!attached_map["t2"].height_locked);
+    }
+
+    #[test]
+    fn build_reader_doc_does_not_tail_fallback_stale_cached_turn_outside_clean_window() {
+        let now = crate::usage::now_unix_secs();
+        let mut world = World::default();
+        world.terminals.insert(
+            "t1".to_string(),
+            crate::model::TerminalInfo {
+                address: "t1".to_string(),
+                status_app: Some("codex".to_string()),
+                status_word: Some("working".to_string()),
+                turn: 0,
+                ..Default::default()
+            },
+        );
+
+        let mut store = ReplyTimestampStore::load_from_path(None);
+        store.seed_from_world(&world);
+
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(12).unwrap(),
+            std::num::NonZeroU16::new(80).unwrap(),
+            0,
+        );
+        parser.process(b"\xe2\x80\xba Q1\r\n\r\nAnswer 1.\r\n\r\n");
+        world.terminals.get_mut("t1").unwrap().status_word = Some("idle".to_string());
+        world.terminals.get_mut("t1").unwrap().turn = 1;
+
+        assert!(store.observe_world(
+            &world,
+            |_addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| cb(parser.screen_mut(), 1),
+            Some("t1"),
+            None,
+            std::time::Instant::now(),
+            now,
+        ));
+        assert_eq!(store.entries_for("t1")[0].turn, 1);
+
+        let count_timestamp_lines = |doc: &crate::reader::ReaderDoc| -> usize {
+            doc.lines
+                .iter()
+                .filter(|line| match line {
+                    crate::reader::ReaderLineKind::Text(runs) => runs
+                        .iter()
+                        .any(|(_, style)| *style == crate::reader::ReaderRunStyle::Timestamp),
+                    _ => false,
+                })
+                .count()
+        };
+
+        // Case A: turn 1 rolled out of Clean mode's 3-turn window and world is now at turn 4 -> no stale fallback on turn 4.
+        world.terminals.get_mut("t1").unwrap().turn = 4;
+        let four_turns = concat!(
+            "\u{203A} Q1\n\nAnswer 1.\n\n",
+            "\u{203A} Q2\n\nAnswer 2.\n\n",
+            "\u{203A} Q3\n\nAnswer 3.\n\n",
+            "\u{203A} Q4\n\nAnswer 4.\n",
+        );
+        let stale_doc = build_reader_doc_for_terminal(
+            &world,
+            Some("t1"),
+            four_turns,
+            "Codex",
+            true,
+            true,
+            None,
+            Some(&store),
+        );
+        assert_eq!(count_timestamp_lines(&stale_doc), 0);
+
+        // Case B: world matches the cached turn 1, so tail fallback attaches when verbatim anchor does not match.
+        world.terminals.get_mut("t1").unwrap().turn = 1;
+        let single_turn_reflowed = "\u{203A} Q1\n\nWrapped answer text that lost verbatim match.\n";
+        let current_doc = build_reader_doc_for_terminal(
+            &world,
+            Some("t1"),
+            single_turn_reflowed,
+            "Codex",
+            true,
+            true,
+            None,
+            Some(&store),
+        );
+        assert_eq!(count_timestamp_lines(&current_doc), 1);
     }
 }
