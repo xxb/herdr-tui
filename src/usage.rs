@@ -89,9 +89,17 @@ pub struct AgySessionHint {
     pub cwd: Option<String>,
     pub title: Option<String>,
     pub status_secs: Option<u64>,
+    pub is_working: bool,
 }
 
 type CacheKey = (AgentKind, Option<String>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PinnedSession {
+    session_id: String,
+    cwd: Option<PathBuf>,
+    last_turn: u64,
+}
 
 #[derive(Clone, Debug)]
 struct QuotaRequest {
@@ -99,6 +107,8 @@ struct QuotaRequest {
     kind: AgentKind,
     agy_hint: Option<AgySessionHint>,
     generation: u64,
+    cwd_path: Option<PathBuf>,
+    turn: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +118,7 @@ enum QuotaFetchOutcome {
     Authoritative {
         metrics: Vec<QuotaMetric>,
         context: Option<ContextUsage>,
+        resolved_session_id: Option<String>,
     },
     /// Local SQLite helper timed out or transiently failed; retain last-known-good cached metrics
     /// if present and retry shortly.
@@ -125,6 +136,7 @@ struct TrackerState {
     cache: HashMap<CacheKey, CacheEntry>,
     in_flight: HashSet<CacheKey>,
     generations: HashMap<CacheKey, u64>,
+    pinned_sessions: HashMap<CacheKey, PinnedSession>,
 }
 
 pub struct UsageTracker {
@@ -199,7 +211,11 @@ impl UsageTracker {
                     let cur_gen = guard.generations.get(&req.cache_key).copied().unwrap_or(0);
                     let invalidated_midflight = cur_gen != req.generation;
                     let next_entry = match outcome {
-                        QuotaFetchOutcome::Authoritative { metrics, context } => {
+                        QuotaFetchOutcome::Authoritative {
+                            metrics,
+                            context,
+                            resolved_session_id,
+                        } => {
                             let ttl = if invalidated_midflight {
                                 Duration::ZERO
                             } else if metrics.is_empty() && context.is_none() {
@@ -207,6 +223,26 @@ impl UsageTracker {
                             } else {
                                 normal_ttl
                             };
+                            if !invalidated_midflight {
+                                if let Some(sid) = resolved_session_id {
+                                    let should_pin = guard
+                                        .pinned_sessions
+                                        .get(&req.cache_key)
+                                        .is_none_or(|prev| {
+                                            prev.cwd == req.cwd_path && req.turn >= prev.last_turn
+                                        });
+                                    if should_pin {
+                                        guard.pinned_sessions.insert(
+                                            req.cache_key.clone(),
+                                            PinnedSession {
+                                                session_id: sid,
+                                                cwd: req.cwd_path.clone(),
+                                                last_turn: req.turn,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                             CacheEntry {
                                 fetched_at: now,
                                 ttl,
@@ -264,6 +300,8 @@ impl UsageTracker {
                         });
                         st.generations
                             .retain(|k, _| st.cache.contains_key(k) || st.in_flight.contains(k));
+                        st.pinned_sessions
+                            .retain(|k, _| st.cache.contains_key(k) || st.in_flight.contains(k));
                     }
                     guard.cache.insert(req.cache_key, next_entry);
                 }
@@ -309,12 +347,28 @@ impl UsageTracker {
         let info = world.terminals.get(addr)?;
         let kind = detect_agent_from_terminal(info)?;
         let cache_key = (kind, Some(info.address.clone()));
-        let agy_hint = Some(extract_agy_session_hint(info));
+        let mut agy_hint = extract_session_hint(kind, info);
+        let cwd_path = agy_hint.cwd.as_deref().map(canonicalize_or_normalize_path);
 
         let mut enqueue = false;
         let mut generation = 0u64;
         let cached = {
             let mut guard = self.state.lock().unwrap();
+            let pin_stale = guard
+                .pinned_sessions
+                .get(&cache_key)
+                .is_some_and(|p| p.cwd != cwd_path || info.turn < p.last_turn);
+            if pin_stale {
+                guard.pinned_sessions.remove(&cache_key);
+                if let Some(entry) = guard.cache.get_mut(&cache_key) {
+                    entry.ttl = Duration::ZERO;
+                    entry.quota.context = None;
+                }
+            } else if agy_hint.conversation_id.is_none() {
+                if let Some(pinned) = guard.pinned_sessions.get(&cache_key) {
+                    agy_hint.conversation_id = Some(pinned.session_id.clone());
+                }
+            }
             let (entry_opt, expired) = match guard.cache.get(&cache_key) {
                 Some(entry) => (
                     Some(entry.quota.clone()),
@@ -334,8 +388,10 @@ impl UsageTracker {
             let req = QuotaRequest {
                 cache_key: cache_key.clone(),
                 kind,
-                agy_hint,
+                agy_hint: Some(agy_hint),
                 generation,
+                cwd_path,
+                turn: info.turn,
             };
             if self.req_tx.try_send(req).is_err() {
                 let mut guard = self.state.lock().unwrap();
@@ -351,19 +407,40 @@ impl UsageTracker {
     }
 }
 
-pub fn extract_conversation_id_from_argv(argv: &[String]) -> Option<String> {
+fn extract_flag_value_from_argv(argv: &[String], flags: &[&str]) -> Option<String> {
     let mut iter = argv.iter();
     while let Some(arg) = iter.next() {
         let trimmed = arg.trim();
-        if let Some(val) = trimmed.strip_prefix("--conversation=") {
-            let id = val.trim();
-            if !id.is_empty() {
+        for flag in flags {
+            if let Some(id) = trimmed
+                .strip_prefix(flag)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && !id.starts_with('-'))
+            {
                 return Some(id.to_string());
             }
-        } else if trimmed == "--conversation" {
-            if let Some(next) = iter.next() {
+        }
+        if flags.contains(&trimmed) {
+            if let Some(id) = iter
+                .next()
+                .map(|s| s.trim())
+                .filter(|id| !id.is_empty() && !id.starts_with('-'))
+            {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_codex_resume_subcommand_id(argv: &[String]) -> Option<String> {
+    let mut iter = argv.iter().enumerate();
+    while let Some((idx, arg)) = iter.next() {
+        if idx > 0 && arg.trim() == "resume" {
+            if let Some((_, next)) = iter.next() {
                 let id = next.trim();
-                if !id.is_empty() {
+                if !id.is_empty() && !id.starts_with('-') {
                     return Some(id.to_string());
                 }
             }
@@ -372,8 +449,25 @@ pub fn extract_conversation_id_from_argv(argv: &[String]) -> Option<String> {
     None
 }
 
-fn extract_agy_session_hint(info: &TerminalInfo) -> AgySessionHint {
-    let conversation_id = extract_conversation_id_from_argv(&info.fg_argv);
+pub fn extract_conversation_id_from_argv(argv: &[String]) -> Option<String> {
+    extract_flag_value_from_argv(argv, &["--conversation"])
+}
+
+fn extract_session_id_from_argv(kind: AgentKind, argv: &[String]) -> Option<String> {
+    match kind {
+        AgentKind::Antigravity => extract_conversation_id_from_argv(argv),
+        AgentKind::Claude => {
+            extract_flag_value_from_argv(argv, &["--resume", "-r", "--session-id"])
+        }
+        AgentKind::Codex => extract_flag_value_from_argv(argv, &["--session", "--session-id"])
+            .or_else(|| extract_codex_resume_subcommand_id(argv)),
+        AgentKind::OpenCode => extract_flag_value_from_argv(argv, &["--session", "-s"]),
+        AgentKind::Freebuff => None,
+    }
+}
+
+fn extract_session_hint(kind: AgentKind, info: &TerminalInfo) -> AgySessionHint {
+    let conversation_id = extract_session_id_from_argv(kind, &info.fg_argv);
     let cwd = info
         .fg_cwd
         .as_deref()
@@ -388,10 +482,11 @@ fn extract_agy_session_hint(info: &TerminalInfo) -> AgySessionHint {
         let t = info.title.trim();
         (!t.is_empty()).then(|| t.to_string())
     };
-    let settled = !matches!(
+    let is_working = matches!(
         info.agent_state(),
         AgentState::Working | AgentState::Blocked
-    ) && info.turn > 0;
+    );
+    let settled = !is_working && info.turn > 0;
     let status_secs = settled
         .then(|| info.status_ms.map(|ms| ms / 1000).filter(|&s| s > 0))
         .flatten();
@@ -400,7 +495,16 @@ fn extract_agy_session_hint(info: &TerminalInfo) -> AgySessionHint {
         cwd,
         title,
         status_secs,
+        is_working,
     }
+}
+
+#[cfg(test)]
+fn extract_agy_session_hint(info: &TerminalInfo) -> AgySessionHint {
+    extract_session_hint(
+        detect_agent_from_terminal(info).unwrap_or(AgentKind::Antigravity),
+        info,
+    )
 }
 
 #[cfg(test)]
@@ -711,23 +815,37 @@ fn collect_quota_for_agent(
     let now_secs = now_unix_secs();
     match kind {
         AgentKind::Codex => {
-            let (metrics, context) = collect_codex_metrics_and_context(now_secs, hint);
-            QuotaFetchOutcome::Authoritative { metrics, context }
+            let (metrics, context, resolved_session_id) =
+                collect_codex_metrics_and_context(now_secs, hint);
+            QuotaFetchOutcome::Authoritative {
+                metrics,
+                context,
+                resolved_session_id,
+            }
         }
         AgentKind::Claude => {
-            let (metrics, context) =
+            let (metrics, context, resolved_session_id) =
                 collect_claude_metrics_and_context(now_secs, cfg, claude_cache, hint);
-            QuotaFetchOutcome::Authoritative { metrics, context }
+            QuotaFetchOutcome::Authoritative {
+                metrics,
+                context,
+                resolved_session_id,
+            }
         }
         AgentKind::OpenCode => collect_opencode_metrics(now_secs, cfg, hint),
         AgentKind::Antigravity => {
-            let (metrics, context) =
+            let (metrics, context, resolved_session_id) =
                 collect_antigravity_metrics_and_context(now_secs, hint, agy_cache);
-            QuotaFetchOutcome::Authoritative { metrics, context }
+            QuotaFetchOutcome::Authoritative {
+                metrics,
+                context,
+                resolved_session_id,
+            }
         }
         AgentKind::Freebuff => QuotaFetchOutcome::Authoritative {
             metrics: collect_freebuff_metrics(now_secs),
             context: None,
+            resolved_session_id: None,
         },
     }
 }
@@ -744,16 +862,40 @@ fn canonicalize_or_normalize_path(p: &str) -> PathBuf {
     })
 }
 
-type ContextFileRank = (bool, std::cmp::Reverse<u64>, u64, SystemTime);
+const SETTLED_CONTEXT_MATCH_MAX_DIFF_SECS: u64 = 180;
+const SETTLED_CONTEXT_AMBIGUITY_MARGIN_SECS: u64 = 30;
 
-fn context_file_rank(eff_ts: u64, mtime: SystemTime, status_secs: Option<u64>) -> ContextFileRank {
-    match status_secs {
-        Some(target) => {
-            let diff = eff_ts.abs_diff(target);
-            (diff <= 3_600, std::cmp::Reverse(diff), eff_ts, mtime)
+struct SettledContextCandidate {
+    diff: u64,
+    eff_ts: u64,
+    mtime: SystemTime,
+    context: ContextUsage,
+    session_id: Option<String>,
+}
+
+fn select_unambiguous_settled_context(
+    mut candidates: Vec<SettledContextCandidate>,
+) -> (Option<ContextUsage>, Option<String>) {
+    candidates.sort_by_key(|c| {
+        (
+            c.diff,
+            std::cmp::Reverse(c.eff_ts),
+            std::cmp::Reverse(c.mtime),
+        )
+    });
+    let Some(best) = candidates.first() else {
+        return (None, None);
+    };
+    if let Some(second) = candidates.get(1) {
+        if second.diff
+            <= best
+                .diff
+                .saturating_add(SETTLED_CONTEXT_AMBIGUITY_MARGIN_SECS)
+        {
+            return (None, None);
         }
-        None => (false, std::cmp::Reverse(0), eff_ts, mtime),
     }
+    (Some(best.context), best.session_id.clone())
 }
 
 fn collect_recursive_files(
@@ -913,7 +1055,13 @@ fn codex_home_dir() -> Option<PathBuf> {
         .or_else(|| home_dir().map(|h| h.join(".codex")))
 }
 
-fn read_codex_session_meta_cwd_and_window(path: &Path) -> Option<(PathBuf, Option<u64>)> {
+struct CodexSessionMeta {
+    session_id: Option<String>,
+    cwd: PathBuf,
+    context_window: Option<u64>,
+}
+
+fn read_codex_session_meta(path: &Path) -> Option<CodexSessionMeta> {
     let file = File::open(path).ok()?;
     let mut reader = BufReader::new(file.take(64 * 1024));
     let mut line = String::new();
@@ -935,21 +1083,95 @@ fn read_codex_session_meta_cwd_and_window(path: &Path) -> Option<(PathBuf, Optio
         .get("cwd")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())?;
-    let meta_window = payload
+    let context_window = payload
         .get("context_window")
         .and_then(Value::as_u64)
         .filter(|&w| w > 0);
-    Some((canonicalize_or_normalize_path(cwd), meta_window))
+    let session_id = payload
+        .get("id")
+        .or_else(|| payload.get("session_id"))
+        .or_else(|| val.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+    Some(CodexSessionMeta {
+        session_id,
+        cwd: canonicalize_or_normalize_path(cwd),
+        context_window,
+    })
 }
 
-pub fn collect_codex_context_from_sessions_dir(
+fn read_codex_latest_token_count_in_tail(
+    path: &Path,
+    meta_window: Option<u64>,
+    mtime_secs: u64,
+) -> Option<(u64, ContextUsage)> {
+    let tail = read_tail_string(path, 256 * 1024)?;
+    for line in tail.lines().rev() {
+        if !line.contains("\"token_count\"") && !line.contains("\"last_token_usage\"") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(payload) = val.get("payload") else {
+            continue;
+        };
+        let is_tc = payload.get("type").and_then(Value::as_str) == Some("token_count")
+            || payload.get("info").is_some();
+        if !is_tc {
+            continue;
+        }
+        let Some(info) = payload.get("info").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let Some(tokens) = info
+            .get("last_token_usage")
+            .and_then(|l| l.get("input_tokens"))
+            .and_then(Value::as_u64)
+            .filter(|&t| t > 0)
+        else {
+            continue;
+        };
+        let window = info
+            .get("model_context_window")
+            .and_then(Value::as_u64)
+            .filter(|&w| w > 0)
+            .or(meta_window);
+        let event_ts = val
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_utc_iso8601_secs)
+            .or_else(|| val.get("timestamp").and_then(Value::as_u64));
+        return Some((
+            event_ts.unwrap_or(mtime_secs),
+            ContextUsage { tokens, window },
+        ));
+    }
+    None
+}
+
+fn collect_codex_context_and_session_from_sessions_dir(
     sessions_dir: &Path,
     cwd: &str,
+    session_id: Option<&str>,
     status_secs: Option<u64>,
     now_secs: u64,
-) -> Option<ContextUsage> {
-    if !sessions_dir.is_dir() || cwd.trim().is_empty() {
-        return None;
+) -> (Option<ContextUsage>, Option<String>) {
+    let explicit_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+    if !sessions_dir.is_dir()
+        || cwd.trim().is_empty()
+        || (explicit_sid.is_none() && status_secs.is_none())
+    {
+        return (None, None);
     }
     let target_cwd = canonicalize_or_normalize_path(cwd);
     let min_mtime = UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(7 * 86_400));
@@ -957,95 +1179,108 @@ pub fn collect_codex_context_from_sessions_dir(
     collect_recursive_files(sessions_dir, "jsonl", Some(min_mtime), &mut files);
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    let mut best: Option<(ContextFileRank, ContextUsage)> = None;
+    let mut explicit_best: Option<(u64, SystemTime, ContextUsage, Option<String>)> = None;
+    let mut settled_candidates = Vec::new();
     let mut scanned_non_subagent = 0usize;
+
     for (mtime, path) in files.into_iter().take(128) {
-        let Some((sess_cwd, meta_window)) = read_codex_session_meta_cwd_and_window(&path) else {
+        let Some(meta) = read_codex_session_meta(&path) else {
             continue;
         };
         scanned_non_subagent += 1;
         if scanned_non_subagent > 64 {
             break;
         }
-        if sess_cwd != target_cwd {
+        if meta.cwd != target_cwd {
             continue;
         }
-        let Some(tail) = read_tail_string(&path, 256 * 1024) else {
-            continue;
-        };
+        if let Some(target_sid) = explicit_sid {
+            if meta.session_id.as_deref() != Some(target_sid) {
+                continue;
+            }
+        }
         let mtime_secs = mtime
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        for line in tail.lines().rev() {
-            if !line.contains("\"token_count\"") && !line.contains("\"last_token_usage\"") {
-                continue;
+        let Some((eff_ts, ctx)) =
+            read_codex_latest_token_count_in_tail(&path, meta.context_window, mtime_secs)
+        else {
+            continue;
+        };
+        if explicit_sid.is_some() {
+            if explicit_best
+                .as_ref()
+                .is_none_or(|(prev_ts, prev_m, _, _)| (eff_ts, mtime) > (*prev_ts, *prev_m))
+            {
+                explicit_best = Some((eff_ts, mtime, ctx, meta.session_id));
             }
-            let Ok(val) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            let Some(payload) = val.get("payload") else {
-                continue;
-            };
-            let is_tc = payload.get("type").and_then(Value::as_str) == Some("token_count")
-                || payload.get("info").is_some();
-            if !is_tc {
-                continue;
+        } else if let Some(target) = status_secs {
+            let diff = eff_ts.abs_diff(target);
+            if diff <= SETTLED_CONTEXT_MATCH_MAX_DIFF_SECS {
+                settled_candidates.push(SettledContextCandidate {
+                    diff,
+                    eff_ts,
+                    mtime,
+                    context: ctx,
+                    session_id: meta.session_id,
+                });
             }
-            let Some(info) = payload.get("info").filter(|v| v.is_object()) else {
-                continue;
-            };
-            let Some(tokens) = info
-                .get("last_token_usage")
-                .and_then(|l| l.get("input_tokens"))
-                .and_then(Value::as_u64)
-                .filter(|&t| t > 0)
-            else {
-                continue;
-            };
-            let window = info
-                .get("model_context_window")
-                .and_then(Value::as_u64)
-                .filter(|&w| w > 0)
-                .or(meta_window);
-            let event_ts = val
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .and_then(parse_utc_iso8601_secs)
-                .or_else(|| val.get("timestamp").and_then(Value::as_u64));
-            let eff_ts = event_ts.unwrap_or(mtime_secs);
-            let rank = context_file_rank(eff_ts, mtime, status_secs);
-            if best.as_ref().is_none_or(|(prev, _)| rank > *prev) {
-                best = Some((rank, ContextUsage { tokens, window }));
-            }
-            break;
         }
     }
-    best.map(|(_, ctx)| ctx)
+
+    if explicit_sid.is_some() {
+        return match explicit_best {
+            Some((_, _, ctx, sid)) => (Some(ctx), sid),
+            None => (None, None),
+        };
+    }
+    select_unambiguous_settled_context(settled_candidates)
+}
+
+#[cfg(test)]
+pub fn collect_codex_context_from_sessions_dir(
+    sessions_dir: &Path,
+    cwd: &str,
+    status_secs: Option<u64>,
+    now_secs: u64,
+) -> Option<ContextUsage> {
+    collect_codex_context_and_session_from_sessions_dir(
+        sessions_dir,
+        cwd,
+        None,
+        status_secs,
+        now_secs,
+    )
+    .0
 }
 
 fn collect_codex_metrics_and_context(
     now_secs: u64,
     hint: Option<&AgySessionHint>,
-) -> (Vec<QuotaMetric>, Option<ContextUsage>) {
+) -> (Vec<QuotaMetric>, Option<ContextUsage>, Option<String>) {
     let Some(codex_home) = codex_home_dir() else {
-        return (Vec::new(), None);
+        return (Vec::new(), None, None);
     };
     let sessions_dir = codex_home.join("sessions");
     let metrics = collect_codex_metrics_from_sessions_dir(&sessions_dir, now_secs);
-    let context = hint.and_then(|h| h.cwd.as_deref()).and_then(|cwd| {
-        collect_codex_context_from_sessions_dir(
-            &sessions_dir,
-            cwd,
-            hint.and_then(|h| h.status_secs),
-            now_secs,
-        )
-    });
-    (metrics, context)
+    let (context, resolved_sid) = hint
+        .and_then(|h| h.cwd.as_deref())
+        .map(|cwd| {
+            collect_codex_context_and_session_from_sessions_dir(
+                &sessions_dir,
+                cwd,
+                hint.and_then(|h| h.conversation_id.as_deref()),
+                hint.and_then(|h| h.status_secs),
+                now_secs,
+            )
+        })
+        .unwrap_or((None, None));
+    (metrics, context, resolved_sid)
 }
 
 fn collect_opencode_metrics(
-    _now_secs: u64,
+    now_secs: u64,
     cfg: &QuotaFileConfig,
     hint: Option<&AgySessionHint>,
 ) -> QuotaFetchOutcome {
@@ -1053,6 +1288,7 @@ fn collect_opencode_metrics(
         return QuotaFetchOutcome::Authoritative {
             metrics: Vec::new(),
             context: None,
+            resolved_session_id: None,
         };
     };
     let db_path = home.join(".local/share/opencode/opencode.db");
@@ -1060,6 +1296,23 @@ fn collect_opencode_metrics(
         return QuotaFetchOutcome::Authoritative {
             metrics: Vec::new(),
             context: None,
+            resolved_session_id: None,
+        };
+    }
+    collect_opencode_metrics_from_db(&db_path, now_secs, cfg, hint)
+}
+
+fn collect_opencode_metrics_from_db(
+    db_path: &Path,
+    _now_secs: u64,
+    cfg: &QuotaFileConfig,
+    hint: Option<&AgySessionHint>,
+) -> QuotaFetchOutcome {
+    if !db_path.is_file() {
+        return QuotaFetchOutcome::Authoritative {
+            metrics: Vec::new(),
+            context: None,
+            resolved_session_id: None,
         };
     }
     let daily_limit = cfg.opencode_daily_requests.unwrap_or(200).max(1);
@@ -1069,6 +1322,8 @@ fn collect_opencode_metrics(
 import sqlite3, json, sys, time, datetime, os
 db_path = sys.argv[1]
 cwd_arg = sys.argv[2] if len(sys.argv) > 2 else ""
+session_id_arg = sys.argv[3] if len(sys.argv) > 3 else ""
+status_secs_arg = sys.argv[4] if len(sys.argv) > 4 else ""
 now_ms = int(time.time() * 1000)
 now_dt = datetime.datetime.now()
 midnight_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1098,45 +1353,91 @@ for ts, raw in rows:
         five_toks += t
 
 context_tokens = None
-if cwd_arg.strip():
+resolved_sid = None
+explicit_sid = session_id_arg.strip()
+target_secs = None
+if status_secs_arg.strip():
     try:
-        norm_cwd = os.path.realpath(cwd_arg.strip())
+        target_secs = int(status_secs_arg.strip())
+    except ValueError:
+        target_secs = None
+
+def to_secs(ts):
+    if not ts:
+        return 0
+    return int(ts // 1000) if ts > 10_000_000_000 else int(ts)
+
+def latest_session_ctx(sid):
+    msg_rows = conn.execute(
+        "SELECT time_created, data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 5",
+        (sid,),
+    ).fetchall()
+    for msg_ts, raw in msg_rows:
+        try:
+            d = json.loads(raw)
+        except Exception:
+            continue
+        toks_obj = d.get("tokens") or {}
+        if not isinstance(toks_obj, dict):
+            continue
+        cache = toks_obj.get("cache") if isinstance(toks_obj.get("cache"), dict) else {}
+        ctx = int(toks_obj.get("input") or 0) + int(cache.get("read") or toks_obj.get("cache_read") or 0) + int(cache.get("write") or toks_obj.get("cache_write") or 0)
+        if ctx > 0:
+            return ctx, to_secs(msg_ts)
+    return None, 0
+
+if explicit_sid or (cwd_arg.strip() and target_secs is not None):
+    try:
+        norm_cwd = os.path.realpath(cwd_arg.strip()) if cwd_arg.strip() else ""
         sess_cols = {r[1] for r in conn.execute("PRAGMA table_info(session)").fetchall()}
         msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(session_message)").fetchall()}
         if {"id", "directory"}.issubset(sess_cols) and {"session_id", "type", "time_created", "data"}.issubset(msg_cols):
-            order_col = "time_updated" if "time_updated" in sess_cols else ("time_created" if "time_created" in sess_cols else "id")
-            where_clause = "WHERE (parent_id IS NULL OR parent_id = '')" if "parent_id" in sess_cols else ""
-            sess_ids = [
-                sid for sid, d in conn.execute(f"SELECT id, directory FROM session {where_clause} ORDER BY {order_col} DESC").fetchall()
-                if isinstance(d, str) and d.strip() and os.path.realpath(d.strip()) == norm_cwd
-            ]
-            for sid in sess_ids[:8]:
-                msg_rows = conn.execute(
-                    "SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 5",
-                    (sid,),
-                ).fetchall()
-                for (raw,) in msg_rows:
-                    try:
-                        d = json.loads(raw)
-                    except Exception:
-                        continue
-                    toks_obj = d.get("tokens") or {}
-                    if not isinstance(toks_obj, dict):
-                        continue
-                    cache = toks_obj.get("cache") if isinstance(toks_obj.get("cache"), dict) else {}
-                    ctx = int(toks_obj.get("input") or 0) + int(cache.get("read") or toks_obj.get("cache_read") or 0) + int(cache.get("write") or toks_obj.get("cache_write") or 0)
-                    if ctx > 0:
-                        context_tokens = ctx
-                        break
-                if context_tokens:
-                    break
+            has_parent = "parent_id" in sess_cols
+            parent_cond = "(parent_id IS NULL OR parent_id = '')" if has_parent else "1=1"
+            if explicit_sid:
+                srow = conn.execute(
+                    f"SELECT id, directory FROM session WHERE id = ? AND {parent_cond}",
+                    (explicit_sid,),
+                ).fetchone()
+                if srow:
+                    s_dir = srow[1]
+                    cwd_ok = (not norm_cwd) or (isinstance(s_dir, str) and s_dir.strip() and os.path.realpath(s_dir.strip()) == norm_cwd)
+                    if cwd_ok:
+                        ctx, _ = latest_session_ctx(explicit_sid)
+                        if ctx:
+                            context_tokens = ctx
+                            resolved_sid = explicit_sid
+            elif norm_cwd and target_secs is not None:
+                order_col = "time_updated" if "time_updated" in sess_cols else ("time_created" if "time_created" in sess_cols else "id")
+                parent_sids = [
+                    sid for sid, d in conn.execute(f"SELECT id, directory FROM session WHERE {parent_cond} ORDER BY {order_col} DESC").fetchall()
+                    if isinstance(d, str) and d.strip() and os.path.realpath(d.strip()) == norm_cwd
+                ]
+                candidates = []
+                for sid in parent_sids[:32]:
+                    ctx, ts_s = latest_session_ctx(sid)
+                    if ctx and ts_s > 0:
+                        diff = abs(ts_s - target_secs)
+                        if diff <= 180:
+                            candidates.append((diff, -ts_s, sid, ctx))
+                candidates.sort()
+                if len(candidates) == 1 or (len(candidates) >= 2 and candidates[1][0] > candidates[0][0] + 30):
+                    context_tokens = candidates[0][3]
+                    resolved_sid = candidates[0][2]
     except Exception:
         pass
 
-print(json.dumps({"day_reqs": day_reqs, "day_toks": day_toks, "five_reqs": five_reqs, "five_toks": five_toks, "context_tokens": context_tokens}))
+print(json.dumps({"day_reqs": day_reqs, "day_toks": day_toks, "five_reqs": five_reqs, "five_toks": five_toks, "context_tokens": context_tokens, "context_session_id": resolved_sid}))
 "#;
 
     let cwd_arg = hint.and_then(|h| h.cwd.as_deref()).unwrap_or("");
+    let session_id_arg = hint
+        .and_then(|h| h.conversation_id.as_deref())
+        .unwrap_or("");
+    let status_secs_arg = hint
+        .and_then(|h| h.status_secs)
+        .map(|s| s.to_string())
+        .unwrap_or_default();
     let Some(stdout) = run_command_stdout_with_timeout(
         "python3",
         [
@@ -1144,6 +1445,8 @@ print(json.dumps({"day_reqs": day_reqs, "day_toks": day_toks, "five_reqs": five_
             OsStr::new(script),
             db_path.as_os_str(),
             OsStr::new(cwd_arg),
+            OsStr::new(session_id_arg),
+            OsStr::new(&status_secs_arg),
         ],
         QUOTA_LOCAL_HELPER_TIMEOUT,
     ) else {
@@ -1164,6 +1467,12 @@ print(json.dumps({"day_reqs": day_reqs, "day_toks": day_toks, "five_reqs": five_
             tokens,
             window: None,
         });
+    let resolved_session_id = val
+        .get("context_session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
     let day_used_pct = ((day_reqs as f64 / daily_limit as f64) * 100.0).clamp(0.0, 100.0);
     let five_used_pct = ((five_reqs as f64 / limit_5h as f64) * 100.0).clamp(0.0, 100.0);
@@ -1190,6 +1499,7 @@ print(json.dumps({"day_reqs": day_reqs, "day_toks": day_toks, "five_reqs": five_
             },
         ],
         context,
+        resolved_session_id,
     }
 }
 
@@ -1325,7 +1635,7 @@ fn parse_claude_file_tail_context(
     path: &Path,
     target_cwd: &Path,
     mtime_secs: u64,
-) -> Option<(u64, ContextUsage)> {
+) -> Option<(Option<String>, u64, ContextUsage)> {
     let tail = read_tail_string(path, 256 * 1024)?;
     let mut head_cwd_loaded = false;
     let mut head_cwd: Option<PathBuf> = None;
@@ -1383,6 +1693,20 @@ fn parse_claude_file_tail_context(
         if tokens == 0 {
             continue;
         }
+        let session_id = obj
+            .get("sessionId")
+            .or_else(|| obj.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
         let ts = obj
             .get("timestamp")
             .and_then(Value::as_str)
@@ -1390,6 +1714,7 @@ fn parse_claude_file_tail_context(
             .or_else(|| obj.get("timestamp").and_then(Value::as_u64))
             .unwrap_or(mtime_secs);
         return Some((
+            session_id,
             ts,
             ContextUsage {
                 tokens,
@@ -1532,14 +1857,19 @@ pub fn collect_claude_metrics_from_dir_cached(
     ]
 }
 
-pub fn collect_claude_context_from_dir(
+fn collect_claude_context_and_session_from_dir(
     projects_dir: &Path,
     cwd: &str,
+    session_id: Option<&str>,
     status_secs: Option<u64>,
     now_secs: u64,
-) -> Option<ContextUsage> {
-    if !projects_dir.is_dir() || cwd.trim().is_empty() {
-        return None;
+) -> (Option<ContextUsage>, Option<String>) {
+    let explicit_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+    if !projects_dir.is_dir()
+        || cwd.trim().is_empty()
+        || (explicit_sid.is_none() && status_secs.is_none())
+    {
+        return (None, None);
     }
     let target_cwd = canonicalize_or_normalize_path(cwd);
     let min_mtime = UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(7 * 86_400));
@@ -1548,22 +1878,64 @@ pub fn collect_claude_context_from_dir(
     files.retain(|(_, path)| !is_claude_subagent_transcript_path(path));
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    let mut best: Option<(ContextFileRank, ContextUsage)> = None;
+    let mut explicit_best: Option<(u64, SystemTime, ContextUsage, Option<String>)> = None;
+    let mut settled_candidates = Vec::new();
     for (mtime, path) in files.into_iter().take(32) {
         let mtime_secs = mtime
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(now_secs);
-        let Some((eff_ts, ctx)) = parse_claude_file_tail_context(&path, &target_cwd, mtime_secs)
+        let Some((sess_id, eff_ts, ctx)) =
+            parse_claude_file_tail_context(&path, &target_cwd, mtime_secs)
         else {
             continue;
         };
-        let rank = context_file_rank(eff_ts, mtime, status_secs);
-        if best.as_ref().is_none_or(|(prev, _)| rank > *prev) {
-            best = Some((rank, ctx));
+        if let Some(target_sid) = explicit_sid {
+            let matches_sid = sess_id.as_deref() == Some(target_sid)
+                || path.file_stem().and_then(|s| s.to_str()) == Some(target_sid);
+            if matches_sid
+                && explicit_best
+                    .as_ref()
+                    .is_none_or(|(prev_ts, prev_m, _, _)| (eff_ts, mtime) > (*prev_ts, *prev_m))
+            {
+                explicit_best = Some((
+                    eff_ts,
+                    mtime,
+                    ctx,
+                    sess_id.or_else(|| Some(target_sid.to_string())),
+                ));
+            }
+        } else if let Some(target) = status_secs {
+            let diff = eff_ts.abs_diff(target);
+            if diff <= SETTLED_CONTEXT_MATCH_MAX_DIFF_SECS {
+                settled_candidates.push(SettledContextCandidate {
+                    diff,
+                    eff_ts,
+                    mtime,
+                    context: ctx,
+                    session_id: sess_id,
+                });
+            }
         }
     }
-    best.map(|(_, ctx)| ctx)
+
+    if explicit_sid.is_some() {
+        return match explicit_best {
+            Some((_, _, ctx, sid)) => (Some(ctx), sid),
+            None => (None, None),
+        };
+    }
+    select_unambiguous_settled_context(settled_candidates)
+}
+
+#[cfg(test)]
+pub fn collect_claude_context_from_dir(
+    projects_dir: &Path,
+    cwd: &str,
+    status_secs: Option<u64>,
+    now_secs: u64,
+) -> Option<ContextUsage> {
+    collect_claude_context_and_session_from_dir(projects_dir, cwd, None, status_secs, now_secs).0
 }
 
 fn collect_claude_metrics_and_context(
@@ -1571,21 +1943,25 @@ fn collect_claude_metrics_and_context(
     cfg: &QuotaFileConfig,
     cache: &mut ClaudeFileCache,
     hint: Option<&AgySessionHint>,
-) -> (Vec<QuotaMetric>, Option<ContextUsage>) {
+) -> (Vec<QuotaMetric>, Option<ContextUsage>, Option<String>) {
     let Some(home) = home_dir() else {
-        return (Vec::new(), None);
+        return (Vec::new(), None, None);
     };
     let projects_dir = home.join(".claude/projects");
     let metrics = collect_claude_metrics_from_dir_cached(&projects_dir, now_secs, cfg, cache);
-    let context = hint.and_then(|h| h.cwd.as_deref()).and_then(|cwd| {
-        collect_claude_context_from_dir(
-            &projects_dir,
-            cwd,
-            hint.and_then(|h| h.status_secs),
-            now_secs,
-        )
-    });
-    (metrics, context)
+    let (context, resolved_sid) = hint
+        .and_then(|h| h.cwd.as_deref())
+        .map(|cwd| {
+            collect_claude_context_and_session_from_dir(
+                &projects_dir,
+                cwd,
+                hint.and_then(|h| h.conversation_id.as_deref()),
+                hint.and_then(|h| h.status_secs),
+                now_secs,
+            )
+        })
+        .unwrap_or((None, None));
+    (metrics, context, resolved_sid)
 }
 
 #[derive(serde::Deserialize)]
@@ -1688,6 +2064,7 @@ fn parse_antigravity_transcript_file_records(path: &Path) -> Option<Vec<(u64, u6
 pub struct ResolvedAgySession {
     pub root_id: Option<String>,
     pub all_ids: HashSet<String>,
+    pub context_ambiguous: bool,
 }
 
 pub fn resolve_antigravity_session_with_root(
@@ -1706,7 +2083,12 @@ pub fn resolve_antigravity_session_with_root(
             root_id = Some(id.to_string());
             all_ids.insert(id.to_string());
         }
-        ResolvedAgySession { root_id, all_ids }
+        let context_ambiguous = root_id.is_none();
+        ResolvedAgySession {
+            root_id,
+            all_ids,
+            context_ambiguous,
+        }
     };
 
     let db_path = agy_root.join("conversation_summaries.db");
@@ -1717,7 +2099,8 @@ pub fn resolve_antigravity_session_with_root(
     let script = r#"
 import datetime, json, os, re, sqlite3, sys, urllib.parse
 
-db_path, explicit_id, cwd_arg, title_arg, target_secs_arg = sys.argv[1:6]
+db_path, explicit_id, cwd_arg, title_arg, target_secs_arg, is_working_arg = sys.argv[1:7]
+is_working = is_working_arg.strip() == "1"
 target_secs = None
 if target_secs_arg.strip():
     try:
@@ -1789,10 +2172,12 @@ for cid, row_title, wuri, pid, active, lmt in rows:
         top_rows.append((cid, row_title or "", wuri or "", int(bool(active)), str(lmt or "")))
 
 target_id = explicit_id.strip() or None
+context_ambiguous = False
 if target_id is None:
     norm_cwd = os.path.realpath(cwd_arg.strip()) if cwd_arg.strip() else ""
     title_lower = title_arg.strip().lower()
     best = None
+    candidates = []
     for cid, row_title, wuri, active, lmt in top_rows:
         paths = []
         try:
@@ -1837,12 +2222,36 @@ if target_id is None:
             diff = abs(eff_ts - target_secs) if eff_ts > 0 else 10**12
             close = 1 if diff <= 3600 else 0
             score = (tier, close, -diff, active, lmt, cid)
+            candidates.append((score, cid, tier, active, diff, close))
         else:
             score = (tier, active, lmt, cid)
+            candidates.append((score, cid, tier, active, None, 0))
         if best is None or score > best[0]:
             best = (score, cid)
-    if best is not None:
+    if best is None:
+        context_ambiguous = True
+    else:
         target_id = best[1]
+        best_score = best[0]
+        best_tier = best_score[0]
+        winning_tier = [c for c in candidates if c[2] == best_tier]
+        if target_secs is not None:
+            best_close = best_score[1]
+            best_diff = -best_score[2]
+            if best_close == 0 or (best_tier != 4 and best_diff > 180):
+                context_ambiguous = True
+            else:
+                close_diffs = sorted(c[4] for c in winning_tier if c[5] == 1)
+                if len(close_diffs) >= 2 and close_diffs[1] <= close_diffs[0] + 30:
+                    context_ambiguous = True
+        else:
+            active_in_tier = sum(1 for c in winning_tier if c[3] == 1)
+            if best_tier == 4:
+                if len(winning_tier) > 1 and active_in_tier != 1:
+                    context_ambiguous = True
+            else:
+                if (not is_working) or active_in_tier != 1:
+                    context_ambiguous = True
 
 out = []
 if target_id:
@@ -1855,13 +2264,14 @@ if target_id:
             if ch not in seen:
                 seen.add(ch)
                 queue.append(ch)
-print(json.dumps({"root": target_id, "ids": out}))
+print(json.dumps({"root": target_id, "ids": out, "context_ambiguous": context_ambiguous}))
 "#;
 
     let explicit_arg = hint.conversation_id.as_deref().unwrap_or("");
     let cwd_arg = hint.cwd.as_deref().unwrap_or("");
     let title_arg = hint.title.as_deref().unwrap_or("");
     let target_secs_arg = hint.status_secs.map(|s| s.to_string()).unwrap_or_default();
+    let is_working_arg = if hint.is_working { "1" } else { "0" };
     let Some(stdout) = run_command_stdout_with_timeout(
         "python3",
         [
@@ -1872,6 +2282,7 @@ print(json.dumps({"root": target_id, "ids": out}))
             OsStr::new(cwd_arg),
             OsStr::new(title_arg),
             OsStr::new(&target_secs_arg),
+            OsStr::new(is_working_arg),
         ],
         QUOTA_LOCAL_HELPER_TIMEOUT,
     ) else {
@@ -1898,7 +2309,15 @@ print(json.dumps({"root": target_id, "ids": out}))
                 .collect()
         })
         .unwrap_or_default();
-    ResolvedAgySession { root_id, all_ids }
+    let context_ambiguous = val
+        .get("context_ambiguous")
+        .and_then(Value::as_bool)
+        .unwrap_or(root_id.is_none());
+    ResolvedAgySession {
+        root_id,
+        all_ids,
+        context_ambiguous,
+    }
 }
 
 #[cfg(test)]
@@ -2062,26 +2481,31 @@ fn collect_antigravity_metrics_and_context(
     now_secs: u64,
     hint: Option<&AgySessionHint>,
     cache: &mut AgyFileCache,
-) -> (Vec<QuotaMetric>, Option<ContextUsage>) {
+) -> (Vec<QuotaMetric>, Option<ContextUsage>, Option<String>) {
     let Some(home) = home_dir() else {
-        return (Vec::new(), None);
+        return (Vec::new(), None, None);
     };
     let agy_root = home.join(".gemini/antigravity-cli");
     let brain_dir = agy_root.join("brain");
     if !brain_dir.is_dir() {
-        return (Vec::new(), None);
+        return (Vec::new(), None, None);
     }
     let resolved = hint
         .map(|h| resolve_antigravity_session_with_root(&agy_root, h))
         .unwrap_or_default();
-    collect_antigravity_metrics_and_context_from_brain_dir_cached(
+    let context_root = (!resolved.context_ambiguous)
+        .then_some(resolved.root_id.as_deref())
+        .flatten();
+    let (metrics, context) = collect_antigravity_metrics_and_context_from_brain_dir_cached(
         &brain_dir,
         now_secs,
         local_utc_offset_secs(),
-        resolved.root_id.as_deref(),
+        context_root,
         &resolved.all_ids,
         cache,
-    )
+    );
+    let resolved_sid = context_root.map(str::to_string);
+    (metrics, context, resolved_sid)
 }
 
 pub fn parse_freebuff_session_quota_json(text: &str, now_secs: u64) -> Option<Vec<QuotaMetric>> {
@@ -2481,6 +2905,7 @@ conn.commit()
             cwd: Some(proj_a.to_string_lossy().into_owned()),
             title: Some("✳ Old Session · agy".to_string()),
             status_secs: None,
+            is_working: false,
         };
         let ids_title = resolve_antigravity_session_ids(&tmp_dir, &title_hint);
         assert_eq!(ids_title, HashSet::from(["conv_idle_a".to_string()]));
@@ -2491,6 +2916,7 @@ conn.commit()
             cwd: Some(proj_a.to_string_lossy().into_owned()),
             title: Some("agy".to_string()),
             status_secs: None,
+            is_working: false,
         };
         let ids_cwd = resolve_antigravity_session_ids(&tmp_dir, &cwd_hint);
         assert_eq!(
@@ -2509,6 +2935,7 @@ conn.commit()
             cwd: Some(proj_a_sub.to_string_lossy().into_owned()),
             title: None,
             status_secs: None,
+            is_working: false,
         };
         let ids_sub = resolve_antigravity_session_ids(&tmp_dir, &sub_hint);
         assert!(ids_sub.contains("conv_active_a"));
@@ -2519,6 +2946,7 @@ conn.commit()
             cwd: Some(unrelated.to_string_lossy().into_owned()),
             title: Some("zsh".to_string()),
             status_secs: None,
+            is_working: false,
         };
         assert!(resolve_antigravity_session_ids(&tmp_dir, &none_hint).is_empty());
 
@@ -2884,11 +3312,13 @@ conn.commit()
                                 tokens: 120_000,
                                 window: None,
                             }),
+                            resolved_session_id: None,
                         }
                     } else {
                         QuotaFetchOutcome::Authoritative {
                             metrics: vec![QuotaMetric::usage("会话", "25M", None)],
                             context: None,
+                            resolved_session_id: None,
                         }
                     }
                 }
@@ -2906,6 +3336,7 @@ conn.commit()
                                 tokens: 22_000,
                                 window: Some(475_000),
                             }),
+                            resolved_session_id: None,
                         }
                     } else {
                         QuotaFetchOutcome::TransientError
@@ -2922,18 +3353,21 @@ conn.commit()
                                 detail: None,
                             }],
                             context: None,
+                            resolved_session_id: None,
                         }
                     } else {
                         // Session expired -> authoritative empty result must clear cached metrics
                         QuotaFetchOutcome::Authoritative {
                             metrics: Vec::new(),
                             context: None,
+                            resolved_session_id: None,
                         }
                     }
                 }
                 _ => QuotaFetchOutcome::Authoritative {
                     metrics: Vec::new(),
                     context: None,
+                    resolved_session_id: None,
                 },
             },
             move || {
@@ -3118,6 +3552,7 @@ conn.commit()
                 cwd: Some(proj_a.to_string_lossy().into_owned()),
                 title: None,
                 status_secs: Some(now_secs - 25),
+                is_working: false,
             },
         );
         assert_eq!(resolved.root_id.as_deref(), Some("conv_near"));
@@ -3403,6 +3838,15 @@ conn.commit()
                 None,
                 now_secs,
             ),
+            None
+        );
+        assert_eq!(
+            collect_claude_context_from_dir(
+                tmp_dir.join("claude_projects").as_path(),
+                &proj.to_string_lossy(),
+                Some(now_secs - 20),
+                now_secs,
+            ),
             Some(ContextUsage {
                 tokens: 154_000,
                 window: None,
@@ -3447,11 +3891,578 @@ conn.commit()
                 None,
                 now_secs,
             ),
+            None
+        );
+        assert_eq!(
+            collect_codex_context_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                Some(now_secs - 20),
+                now_secs,
+            ),
             Some(ContextUsage {
                 tokens: 22_431,
                 window: Some(475_000),
             })
         );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn disambiguates_same_cwd_sessions_via_explicit_id_pinning_and_fails_closed_when_ambiguous() {
+        use crate::model::{SharedSpace, SharedTab};
+        use std::io::Write;
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let now_secs = now_unix_secs().max(40 * 86_400);
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hct_test_session_disambig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let proj = tmp_dir.join("proj");
+        let proj_other = tmp_dir.join("proj_other");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&proj_other).unwrap();
+
+        // 1. Argv session-ID extraction across Antigravity, Claude, Codex, and OpenCode
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Antigravity,
+                &["agy".into(), "--conversation=agy-1".into()],
+            )
+            .as_deref(),
+            Some("agy-1")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Claude,
+                &["claude".into(), "--resume".into(), "claude-u1".into()],
+            )
+            .as_deref(),
+            Some("claude-u1")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Claude,
+                &["claude".into(), "-r=claude-u2".into()],
+            )
+            .as_deref(),
+            Some("claude-u2")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Claude,
+                &["claude".into(), "--session-id".into(), "claude-u3".into()],
+            )
+            .as_deref(),
+            Some("claude-u3")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Claude,
+                &[
+                    "claude".into(),
+                    "--resume".into(),
+                    "--model".into(),
+                    "sonnet".into()
+                ],
+            ),
+            None
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Codex,
+                &["codex".into(), "resume".into(), "codex-u1".into()],
+            )
+            .as_deref(),
+            Some("codex-u1")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Codex,
+                &[
+                    "node".into(),
+                    "/usr/local/bin/codex".into(),
+                    "resume".into(),
+                    "codex-u2".into(),
+                ],
+            )
+            .as_deref(),
+            Some("codex-u2")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Codex,
+                &["codex".into(), "--session=codex-u3".into()],
+            )
+            .as_deref(),
+            Some("codex-u3")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Codex,
+                &["codex".into(), "resume".into(), "--last".into()],
+            ),
+            None
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::OpenCode,
+                &["opencode".into(), "--session".into(), "ses_oc1".into()],
+            )
+            .as_deref(),
+            Some("ses_oc1")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::OpenCode,
+                &["opencode".into(), "-s=ses_oc2".into()],
+            )
+            .as_deref(),
+            Some("ses_oc2")
+        );
+
+        // 2. Codex: 2 parent sessions in same cwd within 30s -> ambiguous fail-closed; explicit ID wins
+        let codex_dir = tmp_dir.join("codex_sessions");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let mut cf1 = File::create(codex_dir.join("c1.jsonl")).unwrap();
+        writeln!(
+            cf1,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"codex-s1\",\"cwd\":{:?},\"source\":\"cli\"}}}}",
+            proj.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            cf1,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":400000,\"last_token_usage\":{{\"input_tokens\":18000}}}}}}}}",
+            now_secs - 50
+        )
+        .unwrap();
+        let mut cf2 = File::create(codex_dir.join("c2.jsonl")).unwrap();
+        writeln!(
+            cf2,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"codex-s2\",\"cwd\":{:?},\"source\":\"cli\"}}}}",
+            proj.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            cf2,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":400000,\"last_token_usage\":{{\"input_tokens\":95000}}}}}}}}",
+            now_secs - 35
+        )
+        .unwrap();
+        let mut cf3 = File::create(codex_dir.join("c3.jsonl")).unwrap();
+        writeln!(
+            cf3,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"codex-s3\",\"cwd\":{:?},\"source\":\"cli\"}}}}",
+            proj.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            cf3,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":400000,\"last_token_usage\":{{\"input_tokens\":44000}}}}}}}}",
+            now_secs - 200
+        )
+        .unwrap();
+
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                None,
+                now_secs,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                Some(now_secs - 42),
+                now_secs,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                Some("codex-s1"),
+                None,
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 18_000,
+                    window: Some(400_000),
+                }),
+                Some("codex-s1".to_string()),
+            )
+        );
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                Some(now_secs - 200),
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 44_000,
+                    window: Some(400_000),
+                }),
+                Some("codex-s3".to_string()),
+            )
+        );
+
+        // 3. Claude: 2 parent sessions in same cwd within 30s -> fail closed; explicit ID wins
+        let claude_dir = tmp_dir.join("claude_projects/proj");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("claude-s1.jsonl"),
+            format!(
+                "{{\"sessionId\":\"claude-s1\",\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":false,\"message\":{{\"usage\":{{\"input_tokens\":40000}}}}}}\n",
+                proj.to_string_lossy(),
+                now_secs - 60
+            ),
+        )
+        .unwrap();
+        fs::write(
+            claude_dir.join("claude-s2.jsonl"),
+            format!(
+                "{{\"sessionId\":\"claude-s2\",\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":false,\"message\":{{\"usage\":{{\"input_tokens\":120000}}}}}}\n",
+                proj.to_string_lossy(),
+                now_secs - 45
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            collect_claude_context_and_session_from_dir(
+                tmp_dir.join("claude_projects").as_path(),
+                &proj.to_string_lossy(),
+                None,
+                Some(now_secs - 52),
+                now_secs,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            collect_claude_context_and_session_from_dir(
+                tmp_dir.join("claude_projects").as_path(),
+                &proj.to_string_lossy(),
+                Some("claude-s1"),
+                None,
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 40_000,
+                    window: None,
+                }),
+                Some("claude-s1".to_string()),
+            )
+        );
+
+        // 4. OpenCode: SQLite disambiguation + subagent exclusion + fail-closed working/ambiguous
+        let oc_db = tmp_dir.join("opencode.db");
+        let py_oc = r#"
+import json, sqlite3, sys
+db_path, proj, now_s = sys.argv[1:4]
+now_s = int(now_s)
+conn = sqlite3.connect(db_path)
+conn.execute(
+    "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, time_updated INTEGER, time_created INTEGER)"
+)
+conn.execute(
+    "CREATE TABLE session_message (session_id TEXT, type TEXT, time_created INTEGER, data TEXT)"
+)
+conn.executemany(
+    "INSERT INTO session VALUES (?,?,?,?,?)",
+    [
+        ("oc_1", proj, None, (now_s - 50) * 1000, (now_s - 500) * 1000),
+        ("oc_2", proj, None, (now_s - 35) * 1000, (now_s - 400) * 1000),
+        ("oc_3", proj, None, (now_s - 180) * 1000, (now_s - 600) * 1000),
+        ("oc_sub", proj, "oc_1", (now_s - 2) * 1000, (now_s - 5) * 1000),
+    ],
+)
+conn.executemany(
+    "INSERT INTO session_message VALUES (?,?,?,?)",
+    [
+        ("oc_1", "assistant", (now_s - 50) * 1000, json.dumps({"tokens": {"input": 11000, "output": 50}})),
+        ("oc_2", "assistant", (now_s - 35) * 1000, json.dumps({"tokens": {"input": 77000, "output": 50}})),
+        ("oc_3", "assistant", (now_s - 180) * 1000, json.dumps({"tokens": {"input": 33000, "output": 50}})),
+        ("oc_sub", "assistant", (now_s - 2) * 1000, json.dumps({"tokens": {"input": 5000, "output": 10}})),
+    ],
+)
+conn.commit()
+"#;
+        let now_s_str = now_secs.to_string();
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_oc),
+                oc_db.as_os_str(),
+                proj.as_os_str(),
+                OsStr::new(&now_s_str),
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+
+        let cfg = QuotaFileConfig::default();
+        let oc_working = collect_opencode_metrics_from_db(
+            &oc_db,
+            now_secs,
+            &cfg,
+            Some(&AgySessionHint {
+                conversation_id: None,
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: None,
+                is_working: true,
+            }),
+        );
+        assert!(matches!(
+            oc_working,
+            QuotaFetchOutcome::Authoritative {
+                context: None,
+                resolved_session_id: None,
+                ..
+            }
+        ));
+        let oc_ambiguous = collect_opencode_metrics_from_db(
+            &oc_db,
+            now_secs,
+            &cfg,
+            Some(&AgySessionHint {
+                conversation_id: None,
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: Some(now_secs - 42),
+                is_working: false,
+            }),
+        );
+        assert!(matches!(
+            oc_ambiguous,
+            QuotaFetchOutcome::Authoritative {
+                context: None,
+                resolved_session_id: None,
+                ..
+            }
+        ));
+        let oc_settled = collect_opencode_metrics_from_db(
+            &oc_db,
+            now_secs,
+            &cfg,
+            Some(&AgySessionHint {
+                conversation_id: None,
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: Some(now_secs - 180),
+                is_working: false,
+            }),
+        );
+        assert!(matches!(
+            oc_settled,
+            QuotaFetchOutcome::Authoritative {
+                context: Some(ContextUsage {
+                    tokens: 33_000,
+                    window: None
+                }),
+                resolved_session_id: Some(ref sid),
+                ..
+            } if sid == "oc_3"
+        ));
+        let oc_explicit = collect_opencode_metrics_from_db(
+            &oc_db,
+            now_secs,
+            &cfg,
+            Some(&AgySessionHint {
+                conversation_id: Some("oc_1".to_string()),
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: None,
+                is_working: true,
+            }),
+        );
+        assert!(matches!(
+            oc_explicit,
+            QuotaFetchOutcome::Authoritative {
+                context: Some(ContextUsage {
+                    tokens: 11_000,
+                    window: None
+                }),
+                resolved_session_id: Some(ref sid),
+                ..
+            } if sid == "oc_1"
+        ));
+
+        // 5. Antigravity: 2 concurrent active parent conversations in same cwd -> context_ambiguous
+        let agy_root = tmp_dir.join("agy_root");
+        fs::create_dir_all(&agy_root).unwrap();
+        let agy_db = agy_root.join("conversation_summaries.db");
+        let py_agy = r#"
+import json, sqlite3, sys
+db_path, proj = sys.argv[1:3]
+conn = sqlite3.connect(db_path)
+conn.execute(
+    "CREATE TABLE conversation_summaries ("
+    "conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, "
+    "parent_conversation_id TEXT, not_fully_idle INTEGER, last_modified_time TEXT)"
+)
+uri = json.dumps(["file://" + proj])
+rows = [
+    ("conv_a1", "Task One", uri, "", 1, "2026-12-01T10:00:00Z"),
+    ("conv_a2", "Task Two", uri, "", 1, "2026-12-01T10:00:05Z"),
+]
+conn.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?)", rows)
+conn.commit()
+"#;
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_agy),
+                agy_db.as_os_str(),
+                proj.as_os_str(),
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+
+        let agy_ambig = resolve_antigravity_session_with_root(
+            &agy_root,
+            &AgySessionHint {
+                conversation_id: None,
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: None,
+                is_working: true,
+            },
+        );
+        assert!(agy_ambig.context_ambiguous);
+
+        let agy_explicit = resolve_antigravity_session_with_root(
+            &agy_root,
+            &AgySessionHint {
+                conversation_id: Some("conv_a1".to_string()),
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: None,
+                is_working: true,
+            },
+        );
+        assert!(!agy_explicit.context_ambiguous);
+        assert_eq!(agy_explicit.root_id.as_deref(), Some("conv_a1"));
+
+        // 6. UsageTracker pinning across turns & reset on cwd/turn decrease
+        let observed_hints: Arc<Mutex<Vec<AgySessionHint>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_hints_bg = Arc::clone(&observed_hints);
+        let (done_tx, done_rx) = mpsc::channel();
+        let tracker = UsageTracker::new_with_collector(
+            move |_, hint, _, _| {
+                if let Some(h) = hint {
+                    observed_hints_bg.lock().unwrap().push(h.clone());
+                }
+                QuotaFetchOutcome::Authoritative {
+                    metrics: vec![QuotaMetric {
+                        window_label: "5h".to_string(),
+                        remaining_percent: 80.0,
+                        value_text: None,
+                        detail: None,
+                    }],
+                    context: Some(ContextUsage {
+                        tokens: 50_000,
+                        window: Some(400_000),
+                    }),
+                    resolved_session_id: Some("pinned-s1".to_string()),
+                }
+            },
+            move || {
+                let _ = done_tx.send(());
+            },
+        );
+
+        let mut world = World::default();
+        world.terminals.insert(
+            "t_pin".to_string(),
+            TerminalInfo {
+                address: "t_pin".to_string(),
+                title: "codex".to_string(),
+                cwd: proj.to_string_lossy().into_owned(),
+                fg_name: Some("codex".to_string()),
+                status_app: Some("codex".to_string()),
+                status_word: Some("done".to_string()),
+                status_ms: Some((now_secs - 10) * 1000),
+                turn: 2,
+                ..Default::default()
+            },
+        );
+        world.doc.spaces.push(SharedSpace {
+            id: "s1".to_string(),
+            name: "Main".to_string(),
+            folder: String::new(),
+            tabs: vec![SharedTab {
+                id: "tab1".to_string(),
+                name: "codex".to_string(),
+                root: serde_json::json!({
+                    "type": "block",
+                    "content": { "terminal": "t_pin" }
+                }),
+                rest: Default::default(),
+            }],
+            rest: Default::default(),
+        });
+        world.active_space_idx = 0;
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab1".to_string());
+        world
+            .active_term_by_tab
+            .insert("tab1".to_string(), "t_pin".to_string());
+
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed_hints.lock().unwrap()[0].conversation_id, None);
+
+        // Next turn working: pin must preserve session_id across invalidate_terminal
+        tracker.invalidate_terminal("t_pin");
+        {
+            let term = world.terminals.get_mut("t_pin").unwrap();
+            term.status_word = Some("working".to_string());
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            observed_hints.lock().unwrap()[1].conversation_id.as_deref(),
+            Some("pinned-s1")
+        );
+        assert!(observed_hints.lock().unwrap()[1].is_working);
+
+        // Turn reset (< last_turn): pin drops & cached context clears
+        {
+            let term = world.terminals.get_mut("t_pin").unwrap();
+            term.turn = 0;
+        }
+        let after_reset = tracker.focused_quota(&world).unwrap();
+        assert_eq!(after_reset.context, None);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed_hints.lock().unwrap()[2].conversation_id, None);
+
+        // Cwd change after re-pinning: pin drops
+        {
+            let term = world.terminals.get_mut("t_pin").unwrap();
+            term.turn = 1;
+            term.cwd = proj_other.to_string_lossy().into_owned();
+        }
+        let after_cwd = tracker.focused_quota(&world).unwrap();
+        assert_eq!(after_cwd.context, None);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed_hints.lock().unwrap()[3].conversation_id, None);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
