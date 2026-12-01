@@ -7,7 +7,8 @@
 
 use crate::model::{AgentState, TerminalInfo, World};
 use crate::reader::{
-    is_agent_user_prompt, is_box_or_rule_line, is_elapsed_summary_row, is_trailing_chrome_text,
+    find_trailing_input_box_start, is_agent_user_prompt, is_box_or_rule_line,
+    is_elapsed_summary_row, is_trailing_chrome_text,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -457,6 +458,14 @@ fn is_skippable_tail_line(line: &ScreenLogicalLine) -> bool {
     unboxed.is_empty() || is_box_or_rule_line(unboxed) || is_trailing_chrome_text(unboxed)
 }
 
+fn anchor_lines_are_only_chrome(anchor_lines: &[String]) -> bool {
+    !anchor_lines.is_empty()
+        && anchor_lines.iter().all(|l| {
+            let unboxed = strip_optional_box_edges(l.trim());
+            unboxed.is_empty() || is_box_or_rule_line(unboxed) || is_trailing_chrome_text(unboxed)
+        })
+}
+
 fn row_is_blank_on_screen(screen: &vt100::Screen, row: u16, cols: u16) -> bool {
     for c in 0..cols {
         if let Some(cell) = screen.cell(row, c) {
@@ -485,6 +494,15 @@ fn stripped_tail_logical_lines(
     rows: u16,
     cols: u16,
 ) -> Option<Vec<ScreenLogicalLine>> {
+    if let Some(cut) = find_trailing_input_box_start(
+        &lines,
+        |l| l.is_blank,
+        |_| false,
+        |l| is_box_or_rule_line(strip_optional_box_edges(l.raw.trim())),
+        |l| strip_optional_box_edges(l.raw.trim()),
+    ) {
+        lines.truncate(cut);
+    }
     while lines.last().is_some_and(is_skippable_tail_line) {
         lines.pop();
     }
@@ -646,6 +664,13 @@ pub fn compute_vt_timestamp_overlays(
     }
 
     let logical = extract_screen_logical_lines(screen, annot_rows, eff_cols);
+    let stripped_body = (scrollback_offset == 0)
+        .then(|| stripped_tail_logical_lines(screen, logical.clone(), annot_rows, eff_cols))
+        .flatten();
+    let max_body_end_row = stripped_body
+        .as_ref()
+        .and_then(|v| v.last())
+        .map(|l| l.end_row);
     let non_empty: Vec<&ScreenLogicalLine> = logical.iter().filter(|l| !l.is_blank).collect();
     if non_empty.is_empty() {
         return None;
@@ -700,12 +725,16 @@ pub fn compute_vt_timestamp_overlays(
     let mut latest_matched = false;
 
     for (entry_idx, entry) in entries.iter().enumerate().rev() {
-        if entry.anchor_lines.is_empty() || upper_bound == 0 {
+        if entry.anchor_lines.is_empty()
+            || anchor_lines_are_only_chrome(&entry.anchor_lines)
+            || upper_bound == 0
+        {
             continue;
         }
-        let matched_idx = (0..upper_bound)
-            .rev()
-            .find(|&idx| match_anchor_at_non_empty(&non_empty, idx, &entry.anchor_lines));
+        let matched_idx = (0..upper_bound).rev().find(|&idx| {
+            max_body_end_row.is_none_or(|max_r| non_empty[idx].end_row <= max_r)
+                && match_anchor_at_non_empty(&non_empty, idx, &entry.anchor_lines)
+        });
         let Some(idx) = matched_idx else {
             continue;
         };
@@ -721,7 +750,9 @@ pub fn compute_vt_timestamp_overlays(
     }
 
     if allow_tail_fallback && !latest_matched {
-        if let Some(stripped) = stripped_tail_logical_lines(screen, logical, annot_rows, eff_cols) {
+        if let Some(stripped) = stripped_body
+            .or_else(|| stripped_tail_logical_lines(screen, logical, annot_rows, eff_cols))
+        {
             if let Some(tail_line) = stripped.last() {
                 let target_row = tail_line.end_row.saturating_add(1);
                 if place_overlay(
@@ -787,7 +818,11 @@ fn merge_terminal_entries(
         if let Some(d) = matched {
             d.turn = d.turn.max(local.turn);
             d.completed_at_secs = d.completed_at_secs.min(local.completed_at_secs);
-            if !local.anchor_lines.is_empty() {
+            if anchor_lines_are_only_chrome(&d.anchor_lines) {
+                d.anchor_lines.clear();
+            }
+            if !local.anchor_lines.is_empty() && !anchor_lines_are_only_chrome(&local.anchor_lines)
+            {
                 d.anchor_lines = local.anchor_lines.clone();
             }
             if local.context_tokens.is_some() {
@@ -795,7 +830,11 @@ fn merge_terminal_entries(
                 d.context_window = local.context_window;
             }
         } else {
-            disk_list.push(local.clone());
+            let mut sanitized = local.clone();
+            if anchor_lines_are_only_chrome(&sanitized.anchor_lines) {
+                sanitized.anchor_lines.clear();
+            }
+            disk_list.push(sanitized);
         }
     }
     disk_list.sort_by_key(|e| (e.completed_at_secs, e.turn));
@@ -825,6 +864,13 @@ impl ReplyTimestampStore {
             if let Ok(text) = fs::read_to_string(path) {
                 if let Ok(parsed) = serde_json::from_str::<PersistedTimestampCache>(&text) {
                     store.entries = parsed.terminals;
+                }
+            }
+        }
+        for list in store.entries.values_mut() {
+            for entry in list {
+                if anchor_lines_are_only_chrome(&entry.anchor_lines) {
+                    entry.anchor_lines.clear();
                 }
             }
         }
@@ -2316,6 +2362,131 @@ mod tests {
         let reloaded = ReplyTimestampStore::load_from_path(Some(cache_path));
         assert_eq!(reloaded.entries_for("t1")[0].context_tokens, Some(154_000));
         assert_eq!(reloaded.entries_for("t1")[0].context_window, Some(475_000));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn strips_footer_banners_below_input_box_and_self_heals_poisoned_cache() {
+        let now = crate::usage::now_unix_secs();
+
+        // 1. Live screen with framed `>` prompt followed by Swarm, timer, or unknown widget banners
+        let feed_screen = |banner: &str, prompt: &str| {
+            let mut parser = vt100::Parser::new(
+                std::num::NonZeroU16::new(14).unwrap(),
+                std::num::NonZeroU16::new(86).unwrap(),
+                0,
+            );
+            let rule = "─".repeat(86);
+            let lines = [
+                "First line of the reply.",
+                "Final response tail line.",
+                "",
+                &rule,
+                prompt,
+                &rule,
+                banner,
+                &rule,
+                "? for shortcuts",
+            ];
+            let mut payload = lines.join("\r\n");
+            // Keep cursor on the prompt row (row 4, col 2) just like live terminal apps.
+            payload.push_str("\x1b[5;3H");
+            parser.process(payload.as_bytes());
+            parser
+        };
+
+        let swarm_banner =
+            "  ● Swarm(Track PR #42 review and …)  Done · 6 posts · alt+s board · alt+x dismiss";
+        let timer_banner = "  ● [16:09:37] 2m timer running";
+        let unknown_banner = "  custom trailing status widget";
+
+        for (banner, prompt) in [
+            (swarm_banner, ">"),
+            (timer_banner, "> "),
+            (unknown_banner, "> Type a message"),
+        ] {
+            let mut parser = feed_screen(banner, prompt);
+            let anchor = extract_response_tail_anchor(parser.screen_mut());
+            assert_eq!(
+                anchor,
+                vec![
+                    "First line of the reply.".to_string(),
+                    "Final response tail line.".to_string(),
+                ],
+                "banner={banner:?}"
+            );
+        }
+
+        // 2. Poisoned cached Swarm anchor is ignored and falls back to blank row 2 under row 1
+        let parser_swarm = feed_screen(swarm_banner, ">");
+        let poisoned_entries = [ReplyTimestampEntry {
+            turn: 24,
+            completed_at_secs: now.saturating_sub(30),
+            anchor_lines: vec![
+                "● Swarm(Track PR #42 review and …) Done · 6 posts · alt+s board · alt+x dismiss"
+                    .to_string(),
+            ],
+            context_tokens: Some(362_000),
+            context_window: None,
+        }];
+        let overlays = compute_vt_timestamp_overlays(
+            parser_swarm.screen(),
+            0,
+            14,
+            86,
+            0,
+            &poisoned_entries,
+            true,
+            now,
+            0,
+        )
+        .expect("fallback overlay should be placed");
+        assert!(
+            overlays[2].is_some(),
+            "timestamp should land on blank separator row 2 directly under response tail"
+        );
+        assert!(overlays[2].as_ref().unwrap().text.contains("ctx 362k"));
+        assert!(overlays[6].is_none());
+
+        // 3. Reloading persisted cache clears poisoned chrome-only anchors while keeping timestamp & ctx
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("herdr-tui-heal-cache-{nanos}"));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let cache_path = tmp_dir.join("reply-timestamps.json");
+        let raw_json = serde_json::json!({
+            "terminals": {
+                "t1": [
+                    {
+                        "turn": 24,
+                        "completed_at_secs": now.saturating_sub(60),
+                        "anchor_lines": [
+                            "● Swarm(Track PR #42 review and …) Done · 6 posts · alt+s board · alt+x dismiss"
+                        ],
+                        "context_tokens": 362049
+                    },
+                    {
+                        "turn": 25,
+                        "completed_at_secs": now.saturating_sub(30),
+                        "anchor_lines": ["> Valid markdown blockquote."],
+                        "context_tokens": 120000
+                    }
+                ]
+            }
+        });
+        fs::write(&cache_path, serde_json::to_string(&raw_json).unwrap()).unwrap();
+        let healed = ReplyTimestampStore::load_from_path(Some(cache_path));
+        let t1_entries = healed.entries_for("t1");
+        assert_eq!(t1_entries.len(), 2);
+        assert!(t1_entries[0].anchor_lines.is_empty());
+        assert_eq!(t1_entries[0].completed_at_secs, now.saturating_sub(60));
+        assert_eq!(t1_entries[0].context_tokens, Some(362_049));
+        assert_eq!(
+            t1_entries[1].anchor_lines,
+            vec!["> Valid markdown blockquote.".to_string()]
+        );
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

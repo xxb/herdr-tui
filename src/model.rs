@@ -49,9 +49,11 @@ pub struct TerminalInfo {
     pub fg_cwd: Option<String>,
     pub fg_name: Option<String>,
     pub fg_argv: Vec<String>,
+    pub fg_pid: Option<u32>,
     pub title: String,
     pub status_word: Option<String>,
     pub status_app: Option<String>,
+    pub status_title: Option<String>,
     pub status_msg: Option<String>,
     pub status_ms: Option<u64>,
     pub turn: u64,
@@ -180,6 +182,12 @@ impl TerminalInfo {
             .and_then(Value::as_str)
             .map(String::from);
         let fg_argv = parse_fg_argv(v.get("foreground").and_then(|f| f.get("argv")));
+        let fg_pid = v
+            .get("foreground")
+            .and_then(|f| f.get("pid"))
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0);
         let title = v
             .get("title")
             .and_then(Value::as_str)
@@ -193,6 +201,11 @@ impl TerminalInfo {
         let status_app = v
             .get("status")
             .and_then(|s| s.get("app"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let status_title = v
+            .get("status")
+            .and_then(|s| s.get("title"))
             .and_then(Value::as_str)
             .map(String::from);
         let status_msg = v
@@ -235,9 +248,11 @@ impl TerminalInfo {
             fg_cwd,
             fg_name,
             fg_argv,
+            fg_pid,
             title,
             status_word,
             status_app,
+            status_title,
             status_msg,
             status_ms,
             turn,
@@ -601,6 +616,7 @@ impl World {
                             info.fg_argv.clear();
                             let changed = info.fg_cwd.take().is_some()
                                 | info.fg_name.take().is_some()
+                                | info.fg_pid.take().is_some()
                                 | had_argv;
                             if changed {
                                 EventDisposition::AppliedInPlace
@@ -612,6 +628,11 @@ impl World {
                             let new_name =
                                 data.get("name").and_then(Value::as_str).map(String::from);
                             let new_argv = parse_fg_argv(data.get("argv"));
+                            let new_pid = data
+                                .get("pid")
+                                .and_then(Value::as_u64)
+                                .and_then(|p| u32::try_from(p).ok())
+                                .filter(|&p| p > 0);
                             let mut changed = false;
                             if info.fg_cwd != new_cwd {
                                 info.fg_cwd = new_cwd;
@@ -623,6 +644,10 @@ impl World {
                             }
                             if info.fg_argv != new_argv {
                                 info.fg_argv = new_argv;
+                                changed = true;
+                            }
+                            if info.fg_pid != new_pid {
+                                info.fg_pid = new_pid;
                                 changed = true;
                             }
                             if changed {
@@ -711,6 +736,7 @@ impl World {
                         if data.is_null() || data.get("status").is_some_and(Value::is_null) {
                             let changed = info.status_word.take().is_some()
                                 | info.status_app.take().is_some()
+                                | info.status_title.take().is_some()
                                 | info.status_msg.take().is_some()
                                 | info.status_ms.take().is_some();
                             if changed {
@@ -725,6 +751,7 @@ impl World {
                         {
                             if st_obj.contains_key("state")
                                 || st_obj.contains_key("app")
+                                || st_obj.contains_key("title")
                                 || st_obj.contains_key("msg")
                             {
                                 let new_word = st_obj
@@ -733,6 +760,10 @@ impl World {
                                     .map(String::from);
                                 let new_app =
                                     st_obj.get("app").and_then(Value::as_str).map(String::from);
+                                let new_status_title = st_obj
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .map(String::from);
                                 let new_msg =
                                     st_obj.get("msg").and_then(Value::as_str).map(String::from);
                                 let event_status_ms = data
@@ -753,6 +784,10 @@ impl World {
                                 }
                                 if info.status_app != new_app {
                                     info.status_app = new_app;
+                                    changed = true;
+                                }
+                                if info.status_title != new_status_title {
+                                    info.status_title = new_status_title;
                                     changed = true;
                                 }
                                 if info.status_msg != new_msg {
@@ -2137,31 +2172,72 @@ mod tests {
         let mut parsed = TerminalInfo::from_json(&json!({
             "address": "t1",
             "state": "live",
-            "status": { "app": "antigravity", "state": "done" },
+            "foreground": {
+                "pid": 4242,
+                "name": "agy",
+                "argv": ["agy"],
+                "cwd": "/work"
+            },
+            "status": {
+                "app": "antigravity",
+                "state": "done",
+                "title": "Session One"
+            },
             "status_ms": 1_796_103_640_344u64,
             "turn": 11
         }))
         .unwrap();
         assert_eq!(parsed.status_ms, Some(1_796_103_640_344));
+        assert_eq!(parsed.fg_pid, Some(4242));
+        assert_eq!(parsed.status_title.as_deref(), Some("Session One"));
 
-        // Zero status_ms is normalized to None
+        // Zero status_ms / zero fg_pid are normalized to None
         let zero_ms = TerminalInfo::from_json(&json!({
             "address": "t2",
             "state": "live",
+            "foreground": { "pid": 0, "name": "zsh", "argv": ["zsh"], "cwd": "/work" },
             "status_ms": 0
         }))
         .unwrap();
         assert_eq!(zero_ms.status_ms, None);
+        assert_eq!(zero_ms.fg_pid, None);
 
         let mut world = World::default();
         world.terminals.insert("t1".to_string(), parsed.clone());
+
+        // Foreground event updates and clears `fg_pid` in-place
+        let ev_fg = json!({
+            "params": {
+                "type": "foreground",
+                "terminal": "t1",
+                "data": { "pid": 5252, "name": "agy", "argv": ["agy"], "cwd": "/work" }
+            }
+        });
+        assert_eq!(
+            world.apply_core_event(&ev_fg),
+            EventDisposition::AppliedInPlace
+        );
+        assert_eq!(world.terminals["t1"].fg_pid, Some(5252));
+
+        let ev_fg_null = json!({
+            "params": {
+                "type": "foreground",
+                "terminal": "t1",
+                "data": null
+            }
+        });
+        assert_eq!(
+            world.apply_core_event(&ev_fg_null),
+            EventDisposition::AppliedInPlace
+        );
+        assert_eq!(world.terminals["t1"].fg_pid, None);
 
         // Transitioning to a new status_word without `status_ms` clears stale timestamp
         let ev_working = json!({
             "params": {
                 "type": "status",
                 "terminal": "t1",
-                "data": { "status": { "app": "antigravity", "state": "working" } }
+                "data": { "status": { "app": "antigravity", "state": "working", "title": "Session Two" } }
             }
         });
         assert_eq!(
@@ -2169,6 +2245,10 @@ mod tests {
             EventDisposition::AppliedInPlace
         );
         assert_eq!(world.terminals["t1"].status_ms, None);
+        assert_eq!(
+            world.terminals["t1"].status_title.as_deref(),
+            Some("Session Two")
+        );
 
         // Status event carrying updated `status_ms` populates it in-place
         let ev_done = json!({
@@ -2187,7 +2267,7 @@ mod tests {
         );
         assert_eq!(world.terminals["t1"].status_ms, Some(1_796_103_900_000));
 
-        // Clearing status (`status: null`) clears `status_ms` too
+        // Clearing status (`status: null`) clears `status_ms` and `status_title` too
         parsed.status_ms = Some(1_796_103_900_000);
         let ev_clear = json!({
             "params": {
@@ -2201,5 +2281,6 @@ mod tests {
             EventDisposition::AppliedInPlace
         );
         assert_eq!(world.terminals["t1"].status_ms, None);
+        assert_eq!(world.terminals["t1"].status_title, None);
     }
 }

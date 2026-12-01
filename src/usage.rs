@@ -101,6 +101,7 @@ struct PinnedSession {
     session_id: String,
     cwd: Option<PathBuf>,
     fg_argv: Vec<String>,
+    fg_pid: Option<u32>,
     last_turn: u64,
 }
 
@@ -112,6 +113,7 @@ struct QuotaRequest {
     generation: u64,
     cwd_path: Option<PathBuf>,
     fg_argv: Vec<String>,
+    fg_pid: Option<u32>,
     turn: u64,
     was_settled: bool,
     had_explicit_id: bool,
@@ -159,7 +161,9 @@ fn effective_terminal_cwd(info: &TerminalInfo) -> Option<&str> {
 fn sync_terminal_pin_locked(guard: &mut TrackerState, addr: &str, info: Option<&TerminalInfo>) {
     let cur_kind = info.and_then(detect_agent_from_terminal);
     let is_exited = info.is_some_and(|i| {
-        i.state.eq_ignore_ascii_case("exited") || i.state.eq_ignore_ascii_case("dead")
+        i.state.eq_ignore_ascii_case("finished")
+            || i.state.eq_ignore_ascii_case("exited")
+            || i.state.eq_ignore_ascii_case("dead")
     });
     let cur_cwd = info
         .and_then(effective_terminal_cwd)
@@ -176,7 +180,11 @@ fn sync_terminal_pin_locked(guard: &mut TrackerState, addr: &str, info: Option<&
                 || is_exited
                 || cur_kind != Some(key.0)
                 || pinned.cwd != cur_cwd
-                || info.is_some_and(|i| i.turn < pinned.last_turn || i.fg_argv != pinned.fg_argv);
+                || info.is_some_and(|i| {
+                    i.turn < pinned.last_turn
+                        || i.fg_argv != pinned.fg_argv
+                        || i.fg_pid != pinned.fg_pid
+                });
             invalid.then(|| key.clone())
         })
         .collect();
@@ -283,6 +291,7 @@ impl UsageTracker {
                                             |prev| {
                                                 prev.cwd == req.cwd_path
                                                     && prev.fg_argv == req.fg_argv
+                                                    && prev.fg_pid == req.fg_pid
                                                     && req.turn >= prev.last_turn
                                             },
                                         );
@@ -293,6 +302,7 @@ impl UsageTracker {
                                                 session_id: sid,
                                                 cwd: req.cwd_path.clone(),
                                                 fg_argv: req.fg_argv.clone(),
+                                                fg_pid: req.fg_pid,
                                                 last_turn: req.turn,
                                             },
                                         );
@@ -473,6 +483,7 @@ impl UsageTracker {
                 generation,
                 cwd_path,
                 fg_argv: info.fg_argv.clone(),
+                fg_pid: info.fg_pid,
                 turn: info.turn,
                 was_settled,
                 had_explicit_id,
@@ -553,14 +564,25 @@ fn extract_session_id_from_argv(kind: AgentKind, argv: &[String]) -> Option<Stri
 fn extract_session_hint(kind: AgentKind, info: &TerminalInfo) -> AgySessionHint {
     let conversation_id = extract_session_id_from_argv(kind, &info.fg_argv);
     let cwd = effective_terminal_cwd(info).map(String::from);
-    let title = {
-        let t = info.title.trim();
-        (!t.is_empty()).then(|| t.to_string())
-    };
     let is_working = matches!(
         info.agent_state(),
         AgentState::Working | AgentState::Blocked
     );
+    let mut title_candidates: Vec<String> = Vec::new();
+    let mut push_title = |raw: Option<&str>, max_chars: usize| {
+        if let Some(t) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+            if t.chars().count() <= max_chars && !title_candidates.iter().any(|x| x == t) {
+                title_candidates.push(t.to_string());
+            }
+        }
+    };
+    push_title(info.status_title.as_deref(), 200);
+    if kind == AgentKind::Antigravity && is_working {
+        push_title(info.status_msg.as_deref(), 160);
+    }
+    push_title(Some(info.title.as_str()), 240);
+    let title = (!title_candidates.is_empty()).then(|| title_candidates.join("\n"));
+
     let raw_status_secs = info.status_ms.map(|ms| ms / 1000).filter(|&s| s > 0);
     let settled = !is_working && info.turn > 0;
     let status_secs = settled.then_some(raw_status_secs).flatten();
@@ -2416,7 +2438,7 @@ target_id = explicit_id.strip() or None
 context_ambiguous = False
 if target_id is None:
     norm_cwd = os.path.realpath(cwd_arg.strip()) if cwd_arg.strip() else ""
-    title_lower = title_arg.strip().lower()
+    title_candidates = [t.strip().lower() for t in title_arg.splitlines() if t.strip()]
     best = None
     candidates = []
     for cid, row_title, wuri, active, lmt in top_rows:
@@ -2440,12 +2462,15 @@ if target_id is None:
                     cwd_prefix = True
                     break
         rt = row_title.strip().lower()
-        title_match = len(rt) >= 3 and bool(title_lower) and (rt in title_lower)
-        if cwd_exact and title_match:
+        title_exact = len(rt) >= 3 and any(rt == tc for tc in title_candidates)
+        title_sub = len(rt) >= 3 and any(rt in tc for tc in title_candidates)
+        if cwd_exact and title_exact:
+            tier = 5
+        elif cwd_exact and title_sub:
             tier = 4
         elif cwd_exact:
             tier = 3
-        elif title_match:
+        elif title_exact or title_sub:
             tier = 2
         elif cwd_prefix:
             tier = 1
@@ -2479,7 +2504,7 @@ if target_id is None:
         if target_secs is not None:
             best_close = best_score[1]
             best_diff = -best_score[2]
-            if best_close == 0 or (best_tier != 4 and best_diff > 180):
+            if best_close == 0 or (best_tier < 4 and best_diff > 180):
                 context_ambiguous = True
             else:
                 close_diffs = sorted(c[4] for c in winning_tier if c[5] == 1)
@@ -2487,7 +2512,7 @@ if target_id is None:
                     context_ambiguous = True
         else:
             active_in_tier = [c for c in winning_tier if c[3] == 1]
-            if best_tier == 4:
+            if best_tier >= 4:
                 if len(winning_tier) > 1 and len(active_in_tier) != 1:
                     context_ambiguous = True
             elif is_working:
@@ -5415,6 +5440,234 @@ conn.commit()
         );
         assert!(!agy_idle_pin.context_ambiguous);
         assert_eq!(agy_idle_pin.root_id.as_deref(), Some("conv_a1"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn uses_fg_pid_finished_state_and_status_title_disambiguation() {
+        use crate::model::{SharedSpace, SharedTab};
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let now_secs = now_unix_secs().max(40 * 86_400);
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hct_test_core_fields_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let proj = tmp_dir.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        // 1. `fg_pid` change clears pin synchronously; `state == "finished"` clears via `observe_world`
+        let observed: Arc<Mutex<Vec<AgySessionHint>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_bg = Arc::clone(&observed);
+        let (done_tx, done_rx) = mpsc::channel();
+        let tracker = UsageTracker::new_with_collector(
+            move |_, hint, _, _| {
+                if let Some(h) = hint {
+                    observed_bg.lock().unwrap().push(h.clone());
+                }
+                QuotaFetchOutcome::Authoritative {
+                    metrics: vec![QuotaMetric {
+                        window_label: "5h".to_string(),
+                        remaining_percent: 80.0,
+                        value_text: None,
+                        detail: None,
+                    }],
+                    context: Some(ContextUsage {
+                        tokens: 45_000,
+                        window: None,
+                    }),
+                    resolved_session_id: Some("sess-pid-1".to_string()),
+                }
+            },
+            move || {
+                let _ = done_tx.send(());
+            },
+        );
+
+        let mut world = World::default();
+        world.terminals.insert(
+            "t_fg".to_string(),
+            TerminalInfo {
+                address: "t_fg".to_string(),
+                state: "live".to_string(),
+                title: "agy".to_string(),
+                cwd: proj.to_string_lossy().into_owned(),
+                fg_name: Some("agy".to_string()),
+                fg_argv: vec!["agy".into()],
+                fg_pid: Some(1001),
+                status_app: Some("antigravity".to_string()),
+                status_word: Some("done".to_string()),
+                status_ms: Some((now_secs - 10) * 1000),
+                turn: 4,
+                ..Default::default()
+            },
+        );
+        world.terminals.insert(
+            "t_other".to_string(),
+            TerminalInfo {
+                address: "t_other".to_string(),
+                state: "live".to_string(),
+                title: "zsh".to_string(),
+                cwd: proj.to_string_lossy().into_owned(),
+                fg_name: Some("zsh".to_string()),
+                ..Default::default()
+            },
+        );
+        world.doc.spaces.push(SharedSpace {
+            id: "s1".to_string(),
+            name: "Main".to_string(),
+            folder: String::new(),
+            tabs: vec![
+                SharedTab {
+                    id: "tab1".to_string(),
+                    name: "agy".to_string(),
+                    root: serde_json::json!({
+                        "type": "block",
+                        "content": { "terminal": "t_fg" }
+                    }),
+                    rest: Default::default(),
+                },
+                SharedTab {
+                    id: "tab2".to_string(),
+                    name: "other".to_string(),
+                    root: serde_json::json!({
+                        "type": "block",
+                        "content": { "terminal": "t_other" }
+                    }),
+                    rest: Default::default(),
+                },
+            ],
+            rest: Default::default(),
+        });
+        world.active_space_idx = 0;
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab1".to_string());
+        world
+            .active_term_by_tab
+            .insert("tab1".to_string(), "t_fg".to_string());
+        world
+            .active_term_by_tab
+            .insert("tab2".to_string(), "t_other".to_string());
+
+        // Settled turn pins with fg_pid = Some(1001)
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Changing ONLY fg_pid (same cwd, argv, turn) clears pin synchronously
+        {
+            let t = world.terminals.get_mut("t_fg").unwrap();
+            t.status_word = Some("working".to_string());
+            t.status_ms = Some((now_secs - 2) * 1000);
+            t.fg_pid = Some(2002);
+        }
+        let after_pid = tracker.focused_quota(&world).unwrap();
+        assert_eq!(after_pid.context, None);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            observed.lock().unwrap().last().unwrap().pinned_session_id,
+            None
+        );
+
+        // Re-pin on settled turn, switch focus away, transition to `state = "finished"`
+        {
+            let t = world.terminals.get_mut("t_fg").unwrap();
+            t.status_word = Some("done".to_string());
+            t.turn = 5;
+        }
+        tracker.invalidate_terminal("t_fg");
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab2".to_string());
+        {
+            let t = world.terminals.get_mut("t_fg").unwrap();
+            t.state = "finished".to_string();
+        }
+        tracker.observe_world(&world);
+        {
+            let t = world.terminals.get_mut("t_fg").unwrap();
+            t.state = "live".to_string();
+            t.status_word = Some("working".to_string());
+        }
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab1".to_string());
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            observed.lock().unwrap().last().unwrap().pinned_session_id,
+            None
+        );
+
+        // 2. `status.title` / working `status.msg` tier-5 exact match beats substring `"Fix"` and `done` msg is ignored
+        let done_info = TerminalInfo {
+            address: "t_done".to_string(),
+            cwd: proj.to_string_lossy().into_owned(),
+            title: "agy".to_string(),
+            status_app: Some("antigravity".to_string()),
+            status_word: Some("done".to_string()),
+            status_title: Some("Primary Title".to_string()),
+            status_msg: Some("Final answer summary should not match".to_string()),
+            turn: 2,
+            ..Default::default()
+        };
+        let done_hint = extract_session_hint(AgentKind::Antigravity, &done_info);
+        assert_eq!(done_hint.title.as_deref(), Some("Primary Title\nagy"));
+
+        let work_info = TerminalInfo {
+            address: "t_work".to_string(),
+            cwd: proj.to_string_lossy().into_owned(),
+            title: "agy --dangerously-skip-permissions".to_string(),
+            status_app: Some("antigravity".to_string()),
+            status_word: Some("working".to_string()),
+            status_msg: Some("Real Bug Fix".to_string()),
+            turn: 3,
+            ..Default::default()
+        };
+        let work_hint = extract_session_hint(AgentKind::Antigravity, &work_info);
+        assert_eq!(
+            work_hint.title.as_deref(),
+            Some("Real Bug Fix\nagy --dangerously-skip-permissions")
+        );
+
+        let agy_root = tmp_dir.join("agy_title_root");
+        fs::create_dir_all(&agy_root).unwrap();
+        let agy_db = agy_root.join("conversation_summaries.db");
+        let py_agy = r#"
+import json, sqlite3, sys
+db_path, proj = sys.argv[1:3]
+conn = sqlite3.connect(db_path)
+conn.execute(
+    "CREATE TABLE conversation_summaries ("
+    "conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, "
+    "parent_conversation_id TEXT, not_fully_idle INTEGER, last_modified_time TEXT)"
+)
+uri = json.dumps(["file://" + proj])
+rows = [
+    ("conv_short", "Fix", uri, "", 1, "2026-12-01T10:00:10Z"),
+    ("conv_exact", "Real Bug Fix", uri, "", 1, "2026-12-01T10:00:05Z"),
+]
+conn.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?)", rows)
+conn.commit()
+"#;
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_agy),
+                agy_db.as_os_str(),
+                proj.as_os_str(),
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+
+        let resolved = resolve_antigravity_session_with_root(&agy_root, &work_hint);
+        assert!(!resolved.context_ambiguous);
+        assert_eq!(resolved.root_id.as_deref(), Some("conv_exact"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

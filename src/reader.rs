@@ -476,11 +476,47 @@ pub(crate) fn is_elapsed_summary_row(trimmed: &str) -> bool {
         })
 }
 
+pub(crate) fn is_empty_input_prompt_text(trimmed: &str) -> bool {
+    if matches!(trimmed, "❯" | "›" | ">") {
+        return true;
+    }
+    let Some(rest) = ["❯ ", "› ", "> "]
+        .iter()
+        .find_map(|p| trimmed.strip_prefix(p))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    if rest.chars().count() > 80 {
+        return false;
+    }
+    let lower = rest.to_ascii_lowercase();
+    matches!(
+        lower.trim_end_matches(['.', '…']),
+        "type a message" | "send a message" | "ask anything" | "enter a message"
+    )
+}
+
+fn is_bracketed_hms_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 10
+        && b[0] == b'['
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3] == b':'
+        && b[4].is_ascii_digit()
+        && b[5].is_ascii_digit()
+        && b[6] == b':'
+        && b[7].is_ascii_digit()
+        && b[8].is_ascii_digit()
+        && b[9] == b']'
+}
+
 pub(crate) fn is_trailing_chrome_text(trimmed: &str) -> bool {
     if matches!(trimmed, "❯" | "›" | ">") {
         return true;
     }
-    let mut collapsed = String::with_capacity(trimmed.len().min(128));
+    let mut collapsed = String::with_capacity(trimmed.len().min(144));
     let mut prev_ws = false;
     for ch in trimmed.chars() {
         if ch.is_whitespace() {
@@ -494,10 +530,29 @@ pub(crate) fn is_trailing_chrome_text(trimmed: &str) -> bool {
         }
     }
     let collapsed_chars = collapsed.chars().count();
-    if collapsed_chars > 120 {
+    if collapsed_chars > 140 {
         return false;
     }
     let lower = collapsed.to_ascii_lowercase();
+    let banner_body = collapsed
+        .strip_prefix("● ")
+        .or_else(|| collapsed.strip_prefix("○ "))
+        .or_else(|| collapsed.strip_prefix("• "))
+        .unwrap_or(&collapsed)
+        .trim_start();
+    let banner_lower = banner_body.to_ascii_lowercase();
+    if (banner_lower.starts_with("swarm(")
+        && (lower.contains("alt+s board")
+            || lower.contains("alt+x dismiss")
+            || (collapsed.contains(" · ") && (lower.contains("alt+s") || lower.contains("alt+x")))))
+        || (is_bracketed_hms_prefix(banner_body)
+            && (lower.contains("timer running") || lower.contains("cron")))
+    {
+        return true;
+    }
+    if collapsed_chars > 120 {
+        return false;
+    }
     if [
         "type a message",
         "send a message",
@@ -548,6 +603,69 @@ pub(crate) fn is_trailing_chrome_text(trimmed: &str) -> bool {
         ]
         .iter()
         .any(|h| lower.contains(h))
+}
+
+/// Finds the start index of a trailing empty framed input prompt (plus any status/Swarm/timer
+/// banners rendered below it) so callers can truncate trailing TUI chrome without stripping real
+/// Markdown blockquotes.
+pub(crate) fn find_trailing_input_box_start<'a, T: 'a>(
+    lines: &'a [T],
+    is_blank: impl Fn(&T) -> bool,
+    is_code: impl Fn(&T) -> bool,
+    is_rule: impl Fn(&T) -> bool,
+    unboxed_text: impl Fn(&'a T) -> &'a str,
+) -> Option<usize> {
+    let mut end = lines.len();
+    while end > 0 && is_blank(&lines[end - 1]) {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+
+    let min_idx = end.saturating_sub(10);
+    for i in (min_idx..end).rev() {
+        let line = &lines[i];
+        if is_code(line) || is_blank(line) || is_rule(line) {
+            continue;
+        }
+        if !is_empty_input_prompt_text(unboxed_text(line).trim()) {
+            continue;
+        }
+        let has_rule_before = lines[..i]
+            .iter()
+            .rev()
+            .find(|l| !is_blank(l))
+            .is_some_and(&is_rule);
+        let has_rule_after = lines[i + 1..end]
+            .iter()
+            .find(|l| !is_blank(l))
+            .is_some_and(&is_rule);
+        if !has_rule_before && !has_rule_after {
+            continue;
+        }
+        let below = &lines[i + 1..end];
+        if below.iter().any(&is_code) {
+            continue;
+        }
+        let non_blank_below = below.iter().filter(|l| !is_blank(l)).count();
+        if non_blank_below > 6 {
+            continue;
+        }
+        if !below.is_empty() {
+            let has_footer_signal = below.iter().any(|l| {
+                !is_blank(l) && (is_rule(l) || is_trailing_chrome_text(unboxed_text(l).trim()))
+            });
+            let all_concise = below.iter().all(|l| {
+                is_blank(l) || is_rule(l) || unboxed_text(l).trim().chars().count() <= 160
+            });
+            if !has_footer_signal || !all_concise {
+                continue;
+            }
+        }
+        return Some(i);
+    }
+    None
 }
 
 fn is_trailing_chrome(line: &RawLine) -> bool {
@@ -860,6 +978,16 @@ fn is_shell_prompt_line(text: &str) -> bool {
     false
 }
 
+fn find_raw_trailing_input_box_start(lines: &[RawLine]) -> Option<usize> {
+    find_trailing_input_box_start(
+        lines,
+        |l| matches!(l.kind, RawKind::Blank),
+        |l| l.is_fence || l.is_code_body,
+        |l| matches!(l.kind, RawKind::Divider(_)) || is_box_or_rule_line(l.text().trim()),
+        |l| l.text().trim(),
+    )
+}
+
 fn inject_reader_turn_timestamps(
     lines: &mut Vec<RawLine>,
     timestamps: &[crate::timestamps::ReplyTimestampEntry],
@@ -888,10 +1016,18 @@ fn inject_reader_turn_timestamps(
         return;
     }
 
+    let total_len = lines.len();
     let turn_effective: Vec<Vec<(usize, String)>> = ranges
         .into_iter()
         .map(|range| {
             let mut trim_end = range.end;
+            if range.end == total_len {
+                if let Some(rel_cut) =
+                    find_raw_trailing_input_box_start(&lines[range.start..trim_end])
+                {
+                    trim_end = range.start + rel_cut;
+                }
+            }
             while trim_end > range.start
                 && lines.get(trim_end - 1).is_some_and(|l| {
                     matches!(l.kind, RawKind::Blank | RawKind::Divider(_)) || is_trailing_chrome(l)
@@ -1140,6 +1276,9 @@ pub fn build_reader_doc_from_text_with_timestamps(
         };
     }
 
+    if let Some(cut) = find_raw_trailing_input_box_start(&parsed) {
+        parsed.truncate(cut);
+    }
     while parsed.last().is_some_and(|l| {
         matches!(l.kind, RawKind::Blank | RawKind::Divider(_)) || is_trailing_chrome(l)
     }) {
@@ -1799,5 +1938,117 @@ mod tests {
             l,
             ReaderLineKind::Text(runs) if runs.iter().any(|(_, st)| *st == ReaderRunStyle::Timestamp)
         )));
+    }
+
+    #[test]
+    fn strips_trailing_input_box_banners_and_preserves_markdown_blockquotes() {
+        let base_secs = 1_700_000_000u64;
+        let ts_entry = [crate::timestamps::ReplyTimestampEntry {
+            turn: 1,
+            completed_at_secs: base_secs + 60,
+            anchor_lines: vec!["Final answer line.".to_string()],
+            ..Default::default()
+        }];
+        let expected_ts =
+            crate::timestamps::format_reply_meta_full(&ts_entry[0], base_secs + 120, 0);
+
+        let swarm_transcript = concat!(
+            "> Summarize changes\n",
+            "Final answer line.\n\n",
+            "────────────────────────────────────────\n",
+            ">\n",
+            "────────────────────────────────────────\n",
+            "  ● Swarm(Track PR #42 review and docs)  Done · 6 posts · alt+s board · alt+x dismiss\n",
+            "────────────────────────────────────────\n",
+            "? for shortcuts                        auto · Agent · Model\n",
+        );
+        let timer_transcript = concat!(
+            "> Check status\n",
+            "Final answer line.\n\n",
+            "────────────────────────────────────────\n",
+            ">\n",
+            "────────────────────────────────────────\n",
+            "  ● [16:09:37] 2m timer running\n",
+            "────────────────────────────────────────\n",
+            "esc to cancel\n",
+        );
+        let unknown_widget_transcript = concat!(
+            "> Check status\n",
+            "Final answer line.\n\n",
+            "────────────────────────────────────────\n",
+            "> Type a message\n",
+            "────────────────────────────────────────\n",
+            "  custom status badge\n",
+            "? for shortcuts\n",
+        );
+
+        for sample in [
+            swarm_transcript,
+            timer_transcript,
+            unknown_widget_transcript,
+        ] {
+            for clean in [true, false] {
+                let doc = build_reader_doc_from_text_with_timestamps(
+                    sample,
+                    "antigravity",
+                    true,
+                    clean,
+                    None,
+                    &ts_entry,
+                    true,
+                    base_secs + 120,
+                    0,
+                );
+                let ts_idx = doc
+                    .lines
+                    .iter()
+                    .position(|l| {
+                        matches!(
+                            l,
+                            ReaderLineKind::Text(runs)
+                                if runs == &vec![(expected_ts.clone(), ReaderRunStyle::Timestamp)]
+                        )
+                    })
+                    .expect("timestamp after real answer");
+                assert_eq!(line_text(&doc.lines[ts_idx - 1]), "Final answer line.");
+                if clean {
+                    assert!(
+                        !doc.lines.iter().any(|l| line_text(l).contains("Swarm(")
+                            || line_text(l).contains("timer running")
+                            || line_text(l).contains("custom status badge")),
+                        "Clean mode should strip trailing input-box banner"
+                    );
+                }
+            }
+        }
+
+        // Real Markdown blockquote following a rule must NOT be stripped.
+        let blockquote_transcript = concat!(
+            "> Summarize docs\n",
+            "Intro paragraph.\n\n",
+            "---\n",
+            "> Actual quoted sentence from spec.\n",
+        );
+        let quote_entry = [crate::timestamps::ReplyTimestampEntry {
+            turn: 1,
+            completed_at_secs: base_secs + 60,
+            anchor_lines: vec!["> Actual quoted sentence from spec.".to_string()],
+            ..Default::default()
+        }];
+        let doc_quote = build_reader_doc_from_text_with_timestamps(
+            blockquote_transcript,
+            "antigravity",
+            true,
+            true,
+            None,
+            &quote_entry,
+            false,
+            base_secs + 120,
+            0,
+        );
+        assert!(doc_quote
+            .lines
+            .iter()
+            .any(|l| line_text(l).contains("Actual quoted sentence from spec.")));
     }
 }
