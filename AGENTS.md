@@ -22,6 +22,13 @@
    - Shares attention state via `herdr.seen=<turn>` terminal labels.
 4. **Privacy & No Personal Data**:
    - Never commit machine hostnames, usernames, home paths, IP addresses, or personal emails in code, tests, comments, or documentation.
+5. **Zero-Tolerance Agent ToS Compliance**:
+   - Every feature, UX detail, data source, and integration in `herdr-tui` must strictly comply with the Terms of Service and Acceptable Use Policies of every supported or hosted AI agent (`Codex`, `Claude`, `Antigravity`, `OpenCode`, `Freebuff`, `Gemini`, `Aider`, etc.), with zero exceptions.
+   - **No Credential or Keyring Access**: Never read, extract, decrypt, cache, forward, or reuse any agent's OAuth tokens, API keys, session cookies, auth headers, OS keyrings/keychains, or private credential stores.
+   - **No Undocumented APIs, Internal Ports, or Client Spoofing**: Never query undocumented/private cloud endpoints, internal billing/telemetry RPCs, or undocumented local daemon/language-server sockets/ports; never spoof official client headers/identities or invoke agent binaries via undocumented flags to scrape internal state.
+   - **Strictly Passive, Read-Only Local Observation**: All status, quota, usage, styling, and Reader features must rely solely on standard terminal I/O (PTY VT streams, documented escape sequences such as OSC 7501) or passive, read-only reads of local user-accessible logs, transcripts, and SQLite databases without mutating, locking, or interfering with agent state.
+   - **No Unattended Bypass or Policy Circumvention**: Never inject hidden prompts, auto-bypass agent permission/confirmation/safety gates or rate limits without explicit user input, or pool/rotate accounts.
+   - **Fail-Closed on Ambiguity**: If any proposed feature or edge-case detail falls into a gray area under any agent's ToS, drop or redesign it immediately rather than shipping a borderline workaround.
 
 ## 2. Build & Test Commands
 
@@ -38,4 +45,5 @@ cargo build --release
 - Develop on branch `feat/issue-<N>` (or `fix/issue-<N>`).
 - Run `cargo test` and `cargo clippy` before pushing.
 - Open a Pull Request referencing `Fixes #<N>` and request `@codex review`.
+- Verify every behavioral and data-access detail against Invariant #5 (**Zero-Tolerance Agent ToS Compliance**) before opening or approving a PR.
 - Do not push implementation code directly to `main` or merge without review approval.
