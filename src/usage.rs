@@ -4,7 +4,7 @@
 //! system keyrings, binaries, or external network endpoints are accessed.
 
 use crate::keys::QuotaFileConfig;
-use crate::model::{TerminalInfo, World};
+use crate::model::{AgentState, TerminalInfo, World};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -388,7 +388,13 @@ fn extract_agy_session_hint(info: &TerminalInfo) -> AgySessionHint {
         let t = info.title.trim();
         (!t.is_empty()).then(|| t.to_string())
     };
-    let status_secs = info.status_ms.map(|ms| ms / 1000).filter(|&s| s > 0);
+    let settled = !matches!(
+        info.agent_state(),
+        AgentState::Working | AgentState::Blocked
+    ) && info.turn > 0;
+    let status_secs = settled
+        .then(|| info.status_ms.map(|ms| ms / 1000).filter(|&s| s > 0))
+        .flatten();
     AgySessionHint {
         conversation_id,
         cwd,
@@ -3174,6 +3180,122 @@ conn.commit()
                 window: None,
             })
         );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn working_terminal_omits_status_secs_and_keeps_active_antigravity_conversation() {
+        let now_secs = now_unix_secs().max(40 * 86_400);
+        let working_started_secs = now_secs - 7_200;
+        let idle_ended_secs = working_started_secs - 10;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hct_test_working_status_secs_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let proj = tmp_dir.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        let mk_info = |status: &str, turn: u64, status_ms: u64| TerminalInfo {
+            address: "t_agy".to_string(),
+            cwd: proj.to_string_lossy().into_owned(),
+            status_app: Some("antigravity".to_string()),
+            status_word: Some(status.to_string()),
+            status_ms: Some(status_ms),
+            turn,
+            ..Default::default()
+        };
+
+        // 1. status_secs is omitted while working, blocked, or turn == 0; populated when settled with turn > 0.
+        assert_eq!(
+            extract_agy_session_hint(&mk_info("working", 5, working_started_secs * 1000))
+                .status_secs,
+            None
+        );
+        assert_eq!(
+            extract_agy_session_hint(&mk_info("blocked", 5, working_started_secs * 1000))
+                .status_secs,
+            None
+        );
+        assert_eq!(
+            extract_agy_session_hint(&mk_info("done", 0, idle_ended_secs * 1000)).status_secs,
+            None
+        );
+        assert_eq!(
+            extract_agy_session_hint(&mk_info("done", 3, idle_ended_secs * 1000)).status_secs,
+            Some(idle_ended_secs)
+        );
+
+        // 2. Database scenario from Codex finding: working conv has active=1 and latest event 2h after
+        //    working_started_secs, while older idle conv ended 10s before working_started_secs.
+        let agy_root = tmp_dir.join("agy_root");
+        let agy_brain = agy_root.join("brain");
+        fs::create_dir_all(agy_brain.join("conv_working/.system_generated/logs")).unwrap();
+        fs::create_dir_all(agy_brain.join("conv_idle/.system_generated/logs")).unwrap();
+        fs::write(
+            agy_brain.join("conv_working/.system_generated/logs/transcript.jsonl"),
+            format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{},\"input_tokens\":5000,\"output_tokens\":200,\"cache_read_tokens\":100000}}\n",
+                now_secs
+            ),
+        )
+        .unwrap();
+        fs::write(
+            agy_brain.join("conv_idle/.system_generated/logs/transcript.jsonl"),
+            format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{},\"input_tokens\":1000,\"output_tokens\":100,\"cache_read_tokens\":20000}}\n",
+                idle_ended_secs
+            ),
+        )
+        .unwrap();
+
+        let agy_db = agy_root.join("conversation_summaries.db");
+        let py_agy = r#"
+import datetime, json, sqlite3, sys
+db_path, proj, work_ts, idle_ts = sys.argv[1:5]
+conn = sqlite3.connect(db_path)
+conn.execute(
+    "CREATE TABLE conversation_summaries ("
+    "conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, "
+    "parent_conversation_id TEXT, not_fully_idle INTEGER, last_modified_time TEXT)"
+)
+uri = json.dumps(["file://" + proj])
+fmt = lambda sec: datetime.datetime.fromtimestamp(int(sec), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+rows = [
+    ("conv_idle", "Old Session", uri, "", 0, fmt(idle_ts)),
+    ("conv_working", "Active Session", uri, "", 1, fmt(work_ts)),
+]
+conn.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?)", rows)
+conn.commit()
+"#;
+        let work_s = now_secs.to_string();
+        let idle_s = idle_ended_secs.to_string();
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_agy),
+                agy_db.as_os_str(),
+                proj.as_os_str(),
+                OsStr::new(&work_s),
+                OsStr::new(&idle_s),
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+
+        // While working, resolver preserves the active conversation rather than matching idle_ended_secs.
+        let working_hint =
+            extract_agy_session_hint(&mk_info("working", 5, working_started_secs * 1000));
+        let resolved_working = resolve_antigravity_session_with_root(&agy_root, &working_hint);
+        assert_eq!(resolved_working.root_id.as_deref(), Some("conv_working"));
+
+        // Once settled at `idle_ended_secs`, completion-time tiebreaker picks `conv_idle`.
+        let settled_hint = extract_agy_session_hint(&mk_info("done", 3, idle_ended_secs * 1000));
+        let resolved_settled = resolve_antigravity_session_with_root(&agy_root, &settled_hint);
+        assert_eq!(resolved_settled.root_id.as_deref(), Some("conv_idle"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
