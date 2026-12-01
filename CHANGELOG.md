@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.17.0](https://github.com/xxb/herdr-tui/compare/v0.16.0...v0.17.0) (2026-12-01)
+
+
+### Features
+
+* **ui:** display italic reply timestamps, local context size, and status_ms seeding ([#123](https://github.com/xxb/herdr-tui/issues/123)) ([bdb7fa5](https://github.com/xxb/herdr-tui/commit/bdb7fa5609727b2ab78c515d9ab05e657164466d))
+* **ui:** display passive client-side agent reply completion timestamps ([#120](https://github.com/xxb/herdr-tui/issues/120)) ([5ffd7ff](https://github.com/xxb/herdr-tui/commit/5ffd7ff498c899de8731c7fc33ae7266b3d48d96))
+
 ## [0.16.0](https://github.com/xxb/herdr-tui/compare/v0.15.0...v0.16.0) (2026-11-26)
 
 
