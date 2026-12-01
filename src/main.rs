@@ -4903,7 +4903,8 @@ fn run_app_loop(
     let mut prev_term_rect = Rect::default();
     let mut pending_credits: Vec<(u32, u32)> = Vec::with_capacity(8);
     let mut pending_credit_bytes: usize = 0;
-    let mut reply_timestamps = ReplyTimestampStore::load_default();
+    let mut reply_timestamps =
+        ReplyTimestampStore::load_for_session(session_reporter.session.as_deref());
     reply_timestamps.seed_from_world(world);
 
     loop {

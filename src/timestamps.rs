@@ -11,8 +11,10 @@ use crate::reader::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
@@ -55,7 +57,9 @@ pub struct ReplyTimestampStore {
     entries: HashMap<String, Vec<ReplyTimestampEntry>>,
     prev_state: HashMap<String, (AgentState, u64, bool)>,
     pending_anchors: HashMap<String, PendingAnchorCapture>,
+    provisional_turn: HashMap<String, u64>,
     last_seen_input_seq: Option<u64>,
+    session_scope: Option<String>,
     cache_path: Option<PathBuf>,
 }
 
@@ -196,24 +200,19 @@ pub(crate) fn match_anchor_tail(candidate_lines: &[String], anchor_lines: &[Stri
         }
         // Tolerate differing soft-wrap widths between `vt100` and `terminal.read`.
         let joined_anchor = format!("{a0} {a1}");
-        if joined_anchor.chars().count() >= 16
+        joined_anchor.chars().count() >= 16
             && line_matches_anchor(&candidate_lines[len - 1], &joined_anchor)
-        {
-            return true;
-        }
-        false
     } else {
         let a0 = &anchor_lines[0];
         if line_matches_anchor(&candidate_lines[len - 1], a0) {
             return true;
         }
-        if len >= 2 {
-            let joined_cand = format!("{} {}", candidate_lines[len - 2], candidate_lines[len - 1]);
-            if a0.chars().count() >= 16 && line_matches_anchor(&joined_cand, a0) {
-                return true;
-            }
-        }
-        false
+        len >= 2
+            && a0.chars().count() >= 16
+            && line_matches_anchor(
+                &format!("{} {}", candidate_lines[len - 2], candidate_lines[len - 1]),
+                a0,
+            )
     }
 }
 
@@ -501,13 +500,81 @@ pub fn compute_vt_timestamp_overlays(
     placed_any.then_some(overlays)
 }
 
+fn prune_map(map: &mut HashMap<String, Vec<ReplyTimestampEntry>>, now_secs: u64) {
+    map.retain(|_, list| {
+        if now_secs > ENTRY_MAX_AGE_SECS {
+            let cutoff = now_secs - ENTRY_MAX_AGE_SECS;
+            list.retain(|e| e.completed_at_secs >= cutoff);
+        }
+        if list.len() > MAX_ENTRIES_PER_TERMINAL {
+            let drop_n = list.len() - MAX_ENTRIES_PER_TERMINAL;
+            list.drain(..drop_n);
+        }
+        !list.is_empty()
+    });
+    if map.len() > MAX_TERMINALS {
+        let mut order: Vec<(String, u64)> = map
+            .iter()
+            .map(|(k, v)| {
+                let latest = v.last().map_or(0, |e| e.completed_at_secs);
+                (k.clone(), latest)
+            })
+            .collect();
+        order.sort_by_key(|(_, ts)| *ts);
+        let remove_n = order.len() - MAX_TERMINALS;
+        for (k, _) in order.into_iter().take(remove_n) {
+            map.remove(&k);
+        }
+    }
+}
+
+fn merge_terminal_entries(
+    disk_list: &mut Vec<ReplyTimestampEntry>,
+    local_list: &[ReplyTimestampEntry],
+) {
+    for local in local_list {
+        let matched = disk_list.iter_mut().find(|d| {
+            (local.turn > 0
+                && d.turn == local.turn
+                && (d.completed_at_secs.abs_diff(local.completed_at_secs) <= 60
+                    || (!d.anchor_lines.is_empty() && d.anchor_lines == local.anchor_lines)))
+                || ((d.turn == 0 || local.turn == 0)
+                    && d.completed_at_secs.abs_diff(local.completed_at_secs)
+                        <= SAME_TURN_DEDUP_SECS
+                    && (d.anchor_lines.is_empty()
+                        || local.anchor_lines.is_empty()
+                        || d.anchor_lines == local.anchor_lines))
+        });
+        if let Some(d) = matched {
+            d.turn = d.turn.max(local.turn);
+            d.completed_at_secs = d.completed_at_secs.min(local.completed_at_secs);
+            if !local.anchor_lines.is_empty() {
+                d.anchor_lines = local.anchor_lines.clone();
+            }
+        } else {
+            disk_list.push(local.clone());
+        }
+    }
+    disk_list.sort_by_key(|e| (e.completed_at_secs, e.turn));
+}
+
 impl ReplyTimestampStore {
-    pub fn load_default() -> Self {
-        Self::load_from_path(default_cache_path())
+    pub fn load_for_session(session: Option<&str>) -> Self {
+        Self::load_from_path_with_session(default_cache_path(), session)
     }
 
+    #[cfg(test)]
     pub fn load_from_path(cache_path: Option<PathBuf>) -> Self {
+        Self::load_from_path_with_session(cache_path, None)
+    }
+
+    pub fn load_from_path_with_session(cache_path: Option<PathBuf>, session: Option<&str>) -> Self {
+        let session_scope = session
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         let mut store = Self {
+            session_scope,
             cache_path,
             ..Self::default()
         };
@@ -523,6 +590,13 @@ impl ReplyTimestampStore {
         store
     }
 
+    fn cache_key(&self, addr: &str) -> String {
+        match self.session_scope {
+            Some(ref s) => format!("{s}::{addr}"),
+            None => addr.to_string(),
+        }
+    }
+
     /// Initializes baseline state for already-existing terminals so pre-existing
     /// completed turns never receive fabricated completion timestamps on attach/startup.
     pub fn seed_from_world(&mut self, world: &World) {
@@ -535,11 +609,13 @@ impl ReplyTimestampStore {
     }
 
     pub fn entries_for(&self, addr: &str) -> &[ReplyTimestampEntry] {
-        self.entries.get(addr).map(Vec::as_slice).unwrap_or(&[])
+        let key = self.cache_key(addr);
+        self.entries.get(&key).map(Vec::as_slice).unwrap_or(&[])
     }
 
     pub fn latest_for(&self, addr: &str) -> Option<&ReplyTimestampEntry> {
-        self.entries.get(addr).and_then(|v| v.last())
+        let key = self.cache_key(addr);
+        self.entries.get(&key).and_then(|v| v.last())
     }
 
     /// Observes passive state transitions in `world` and captures/refines response tail anchors
@@ -574,6 +650,8 @@ impl ReplyTimestampStore {
             .retain(|addr, _| world.terminals.contains_key(addr));
         self.pending_anchors
             .retain(|addr, _| world.terminals.contains_key(addr));
+        self.provisional_turn
+            .retain(|addr, _| world.terminals.contains_key(addr));
 
         for (addr, info) in &world.terminals {
             let cur = (info.agent_state(), info.turn, info.is_agent());
@@ -584,6 +662,7 @@ impl ReplyTimestampStore {
 
             if cur.0 == AgentState::Working {
                 self.pending_anchors.remove(addr);
+                self.provisional_turn.remove(addr);
                 continue;
             }
 
@@ -608,33 +687,75 @@ impl ReplyTimestampStore {
                 None => (Vec::new(), true, 0),
             };
 
-            let list = self.entries.entry(addr.clone()).or_default();
-            match list.last_mut() {
-                Some(last)
-                    if (cur.1 > 0 && last.turn == cur.1)
-                        || (last.turn == 0
-                            && cur.1 > 0
-                            && now_secs.saturating_sub(last.completed_at_secs)
-                                <= SAME_TURN_DEDUP_SECS)
-                        || (cur.1 == 0
-                            && last.turn == 0
-                            && now_secs.saturating_sub(last.completed_at_secs)
-                                <= SAME_TURN_DEDUP_SECS) =>
-                {
-                    if last.turn == 0 && cur.1 > 0 {
-                        last.turn = cur.1;
-                    }
+            let key = self.cache_key(addr);
+            let list = self.entries.entry(key).or_default();
+            if turn_advanced
+                && !settled_from_working
+                && self
+                    .provisional_turn
+                    .get(addr)
+                    .is_some_and(|&base| cur.1 > base)
+                && list.last().is_some_and(|last| last.turn == 0)
+            {
+                if let Some(last) = list.last_mut() {
+                    last.turn = cur.1;
                     if !anchor.is_empty() {
                         last.anchor_lines = anchor;
                     }
                 }
-                _ => {
+                self.provisional_turn.remove(addr);
+            } else if settled_from_working {
+                let turn_is_new = cur.1 > 0 && list.last().is_none_or(|last| cur.1 > last.turn);
+                if turn_is_new {
+                    self.provisional_turn.remove(addr);
                     list.push(ReplyTimestampEntry {
                         turn: cur.1,
                         completed_at_secs: now_secs,
                         anchor_lines: anchor,
                     });
+                } else if cur.1 == 0 {
+                    let flicker_dup = list.last().is_some_and(|last| {
+                        last.turn == 0
+                            && now_secs.saturating_sub(last.completed_at_secs)
+                                <= SAME_TURN_DEDUP_SECS
+                            && (anchor.is_empty()
+                                || last.anchor_lines.is_empty()
+                                || last.anchor_lines == anchor)
+                    });
+                    if flicker_dup {
+                        if let Some(last) = list.last_mut() {
+                            if !anchor.is_empty() {
+                                last.anchor_lines = anchor;
+                            }
+                        }
+                    } else {
+                        list.push(ReplyTimestampEntry {
+                            turn: 0,
+                            completed_at_secs: now_secs,
+                            anchor_lines: anchor,
+                        });
+                    }
+                    self.provisional_turn.insert(addr.clone(), 0);
+                } else {
+                    // `status` settled (`Working -> Idle`) before the separate `turn` event arrived;
+                    // append a provisional entry without overwriting the previous turn.
+                    list.push(ReplyTimestampEntry {
+                        turn: 0,
+                        completed_at_secs: now_secs,
+                        anchor_lines: anchor,
+                    });
+                    self.provisional_turn.insert(addr.clone(), cur.1);
                 }
+            } else if let Some(last) = list.last_mut().filter(|l| l.turn == cur.1 && cur.1 > 0) {
+                if !anchor.is_empty() {
+                    last.anchor_lines = anchor;
+                }
+            } else {
+                list.push(ReplyTimestampEntry {
+                    turn: cur.1,
+                    completed_at_secs: now_secs,
+                    anchor_lines: anchor,
+                });
             }
 
             self.pending_anchors.insert(
@@ -656,13 +777,14 @@ impl ReplyTimestampStore {
             };
             let mut keep = pending.waiting_for_attach || now_inst < pending.deadline;
             if keep {
+                let key = self.cache_key(&addr);
                 with_screen(&addr, &mut |scr, vt_seq| {
                     if pending.waiting_for_attach || vt_seq != pending.last_vt_seq {
                         let new_anchor = extract_response_tail_anchor(scr);
                         pending.last_vt_seq = vt_seq;
                         if !new_anchor.is_empty() {
                             if let Some(last) =
-                                self.entries.get_mut(&addr).and_then(|v| v.last_mut())
+                                self.entries.get_mut(&key).and_then(|v| v.last_mut())
                             {
                                 if last.anchor_lines != new_anchor {
                                     last.anchor_lines = new_anchor;
@@ -686,41 +808,17 @@ impl ReplyTimestampStore {
 
         if need_save {
             self.prune(now_secs);
-            self.save_to_disk();
+            self.save_to_disk(now_secs);
         }
         changed
     }
 
     fn prune(&mut self, now_secs: u64) {
-        self.entries.retain(|_, list| {
-            if now_secs > ENTRY_MAX_AGE_SECS {
-                let cutoff = now_secs - ENTRY_MAX_AGE_SECS;
-                list.retain(|e| e.completed_at_secs >= cutoff);
-            }
-            if list.len() > MAX_ENTRIES_PER_TERMINAL {
-                let drop_n = list.len() - MAX_ENTRIES_PER_TERMINAL;
-                list.drain(..drop_n);
-            }
-            !list.is_empty()
-        });
-        if self.entries.len() > MAX_TERMINALS {
-            let mut order: Vec<(String, u64)> = self
-                .entries
-                .iter()
-                .map(|(k, v)| {
-                    let latest = v.last().map_or(0, |e| e.completed_at_secs);
-                    (k.clone(), latest)
-                })
-                .collect();
-            order.sort_by_key(|(_, ts)| *ts);
-            let remove_n = order.len() - MAX_TERMINALS;
-            for (k, _) in order.into_iter().take(remove_n) {
-                self.entries.remove(&k);
-            }
-        }
+        prune_map(&mut self.entries, now_secs);
     }
 
-    fn save_to_disk(&self) {
+    fn save_to_disk(&self, now_secs: u64) {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let Some(ref path) = self.cache_path else {
             return;
         };
@@ -730,30 +828,86 @@ impl ReplyTimestampStore {
         if fs::create_dir_all(parent).is_err() {
             return;
         }
-        let payload = PersistedTimestampCache {
-            terminals: self.entries.clone(),
+        let file_stem = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("reply-timestamps.json");
+        let lock_path = Path::new(parent).join(format!(".{file_stem}.lock"));
+        let lock_file = {
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let Ok(f) = opts.open(&lock_path) else {
+                return;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if f.set_permissions(fs::Permissions::from_mode(0o600))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            f
         };
+
+        let mut locked = false;
+        for _ in 0..25 {
+            match lock_file.try_lock() {
+                Ok(()) => {
+                    locked = true;
+                    break;
+                }
+                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => return,
+            }
+        }
+        if !locked {
+            return;
+        }
+
+        let mut merged: HashMap<String, Vec<ReplyTimestampEntry>> = fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<PersistedTimestampCache>(&text).ok())
+            .map(|parsed| parsed.terminals)
+            .unwrap_or_default();
+        for (k, local_list) in &self.entries {
+            let disk_list = merged.entry(k.clone()).or_default();
+            merge_terminal_entries(disk_list, local_list);
+        }
+        prune_map(&mut merged, now_secs);
+
+        let payload = PersistedTimestampCache { terminals: merged };
         let Ok(json_bytes) = serde_json::to_vec(&payload) else {
             return;
         };
-        let tmp_name = format!(
-            ".{}.tmp.{}",
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("reply-timestamps.json"),
-            std::process::id()
-        );
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{file_stem}.tmp.{}.{seq}", std::process::id());
         let tmp_path = Path::new(parent).join(tmp_name);
-        if fs::write(&tmp_path, &json_bytes).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-            return;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        }
-        if fs::rename(&tmp_path, path).is_err() {
+        let write_ok = (|| -> std::io::Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(&json_bytes)?;
+            file.flush()?;
+            Ok(())
+        })();
+        if write_ok.is_err() || fs::rename(&tmp_path, path).is_err() {
             let _ = fs::remove_file(&tmp_path);
         }
     }
@@ -1076,6 +1230,274 @@ mod tests {
         );
         reloaded.prune(now_secs + 8 * 86_400);
         assert!(reloaded.entries_for("t2").is_empty());
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn status_settling_before_turn_advance_preserves_previous_reply() {
+        let now_secs = crate::usage::now_unix_secs();
+        let t0 = Instant::now();
+        let mut world = World::default();
+        world.terminals.insert(
+            "t1".to_string(),
+            TerminalInfo {
+                address: "t1".to_string(),
+                status_app: Some("codex".to_string()),
+                status_word: Some("working".to_string()),
+                turn: 0,
+                ..Default::default()
+            },
+        );
+
+        let mut store = ReplyTimestampStore::load_from_path(None);
+        store.seed_from_world(&world);
+
+        // Turn 1 completes with `turn = 1` + `status = idle` at T1.
+        let mut scr = vt100::Parser::new(nz(12), nz(60), 0);
+        scr.process(b"> Q1\r\nReply 1.\r\n\r\n");
+        let t1_at = now_secs.saturating_sub(60);
+        world.terminals.get_mut("t1").unwrap().status_word = Some("idle".to_string());
+        world.terminals.get_mut("t1").unwrap().turn = 1;
+        assert!(store.observe_world(
+            &world,
+            |addr, cb| {
+                if addr == "t1" {
+                    cb(scr.screen_mut(), 1);
+                }
+            },
+            Some("t1"),
+            Some(1),
+            t0,
+            t1_at,
+        ));
+        assert_eq!(
+            store.entries_for("t1"),
+            &[ReplyTimestampEntry {
+                turn: 1,
+                completed_at_secs: t1_at,
+                anchor_lines: vec!["Reply 1.".to_string()],
+            }]
+        );
+
+        // Turn 2 starts working (still turn = 1), then `status = idle` arrives BEFORE `turn = 2`.
+        world.terminals.get_mut("t1").unwrap().status_word = Some("working".to_string());
+        let _ = store.observe_world(
+            &world,
+            |addr, cb| {
+                if addr == "t1" {
+                    cb(scr.screen_mut(), 1);
+                }
+            },
+            Some("t1"),
+            Some(2),
+            t0 + Duration::from_millis(50),
+            t1_at + 10,
+        );
+        scr.process(b"> Q2\r\nReply 2.\r\n\r\n");
+        let t2_at = now_secs.saturating_sub(20);
+        world.terminals.get_mut("t1").unwrap().status_word = Some("idle".to_string());
+        assert!(store.observe_world(
+            &world,
+            |addr, cb| {
+                if addr == "t1" {
+                    cb(scr.screen_mut(), 2);
+                }
+            },
+            Some("t1"),
+            Some(2),
+            t0 + Duration::from_millis(100),
+            t2_at,
+        ));
+        // Turn 1 must remain completely untouched while Turn 2 is recorded provisionally.
+        assert_eq!(
+            store.entries_for("t1"),
+            &[
+                ReplyTimestampEntry {
+                    turn: 1,
+                    completed_at_secs: t1_at,
+                    anchor_lines: vec!["Reply 1.".to_string()],
+                },
+                ReplyTimestampEntry {
+                    turn: 0,
+                    completed_at_secs: t2_at,
+                    anchor_lines: vec!["Reply 2.".to_string()],
+                },
+            ]
+        );
+
+        // Separate `turn = 2` event arrives next and upgrades the provisional entry cleanly.
+        world.terminals.get_mut("t1").unwrap().turn = 2;
+        assert!(store.observe_world(
+            &world,
+            |addr, cb| {
+                if addr == "t1" {
+                    cb(scr.screen_mut(), 2);
+                }
+            },
+            Some("t1"),
+            Some(2),
+            t0 + Duration::from_millis(120),
+            t2_at + 1,
+        ));
+        assert_eq!(
+            store.entries_for("t1"),
+            &[
+                ReplyTimestampEntry {
+                    turn: 1,
+                    completed_at_secs: t1_at,
+                    anchor_lines: vec!["Reply 1.".to_string()],
+                },
+                ReplyTimestampEntry {
+                    turn: 2,
+                    completed_at_secs: t2_at,
+                    anchor_lines: vec!["Reply 2.".to_string()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn concurrent_clients_merge_cache_without_losing_updates_and_enforce_0600() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("herdr-tui-ts-merge-{unique}"));
+        let cache_path = tmp_dir.join("reply-timestamps.json");
+        let now_secs = crate::usage::now_unix_secs();
+        let t0 = Instant::now();
+
+        let make_world = |addr: &str, status: &str, turn: u64| {
+            let mut w = World::default();
+            w.terminals.insert(
+                addr.to_string(),
+                TerminalInfo {
+                    address: addr.to_string(),
+                    status_app: Some("codex".to_string()),
+                    status_word: Some(status.to_string()),
+                    turn,
+                    ..Default::default()
+                },
+            );
+            w
+        };
+
+        // Two default-session clients start from empty cache and observe different terminals.
+        let mut client_a = ReplyTimestampStore::load_from_path(Some(cache_path.clone()));
+        let mut client_b = ReplyTimestampStore::load_from_path(Some(cache_path.clone()));
+        let mut world_a = make_world("tA", "working", 0);
+        let mut world_b = make_world("tB", "working", 0);
+        client_a.seed_from_world(&world_a);
+        client_b.seed_from_world(&world_b);
+
+        let mut scr_a = vt100::Parser::new(nz(8), nz(40), 0);
+        scr_a.process(b"Answer A.\r\n\r\n");
+        let mut scr_b = vt100::Parser::new(nz(8), nz(40), 0);
+        scr_b.process(b"Answer B.\r\n\r\n");
+
+        world_a.terminals.get_mut("tA").unwrap().status_word = Some("idle".to_string());
+        world_a.terminals.get_mut("tA").unwrap().turn = 1;
+        assert!(client_a.observe_world(
+            &world_a,
+            |addr, cb| {
+                if addr == "tA" {
+                    cb(scr_a.screen_mut(), 1);
+                }
+            },
+            Some("tA"),
+            Some(1),
+            t0,
+            now_secs.saturating_sub(20),
+        ));
+
+        world_b.terminals.get_mut("tB").unwrap().status_word = Some("idle".to_string());
+        world_b.terminals.get_mut("tB").unwrap().turn = 1;
+        assert!(client_b.observe_world(
+            &world_b,
+            |addr, cb| {
+                if addr == "tB" {
+                    cb(scr_b.screen_mut(), 1);
+                }
+            },
+            Some("tB"),
+            Some(1),
+            t0,
+            now_secs.saturating_sub(15),
+        ));
+
+        // Two session-scoped clients sharing terminal name "t1" stay isolated.
+        let mut sess_work = ReplyTimestampStore::load_from_path_with_session(
+            Some(cache_path.clone()),
+            Some("work"),
+        );
+        let mut sess_other = ReplyTimestampStore::load_from_path_with_session(
+            Some(cache_path.clone()),
+            Some("other"),
+        );
+        let mut w_work = make_world("t1", "working", 0);
+        let mut w_other = make_world("t1", "working", 0);
+        sess_work.seed_from_world(&w_work);
+        sess_other.seed_from_world(&w_other);
+        w_work.terminals.get_mut("t1").unwrap().status_word = Some("idle".to_string());
+        w_work.terminals.get_mut("t1").unwrap().turn = 1;
+        w_other.terminals.get_mut("t1").unwrap().status_word = Some("idle".to_string());
+        w_other.terminals.get_mut("t1").unwrap().turn = 1;
+        assert!(sess_work.observe_world(
+            &w_work,
+            |addr, cb| {
+                if addr == "t1" {
+                    cb(scr_a.screen_mut(), 1);
+                }
+            },
+            Some("t1"),
+            Some(1),
+            t0,
+            now_secs.saturating_sub(10),
+        ));
+        assert!(sess_other.observe_world(
+            &w_other,
+            |addr, cb| {
+                if addr == "t1" {
+                    cb(scr_b.screen_mut(), 1);
+                }
+            },
+            Some("t1"),
+            Some(1),
+            t0,
+            now_secs.saturating_sub(5),
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let reloaded = ReplyTimestampStore::load_from_path(Some(cache_path.clone()));
+        assert_eq!(
+            reloaded.entries_for("tA")[0].anchor_lines,
+            vec!["Answer A.".to_string()]
+        );
+        assert_eq!(
+            reloaded.entries_for("tB")[0].anchor_lines,
+            vec!["Answer B.".to_string()]
+        );
+        let reloaded_work = ReplyTimestampStore::load_from_path_with_session(
+            Some(cache_path.clone()),
+            Some("work"),
+        );
+        let reloaded_other =
+            ReplyTimestampStore::load_from_path_with_session(Some(cache_path), Some("other"));
+        assert_eq!(
+            reloaded_work.entries_for("t1")[0].anchor_lines,
+            vec!["Answer A.".to_string()]
+        );
+        assert_eq!(
+            reloaded_other.entries_for("t1")[0].anchor_lines,
+            vec!["Answer B.".to_string()]
+        );
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
