@@ -8,7 +8,7 @@
 use crate::model::{AgentState, TerminalInfo, World};
 use crate::reader::{
     find_trailing_input_box_start, is_agent_user_prompt, is_box_or_rule_line,
-    is_elapsed_summary_row, is_trailing_chrome_text,
+    is_elapsed_summary_row, is_trailing_chrome_text, is_wide_box_rule_line,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -498,7 +498,7 @@ fn stripped_tail_logical_lines(
         &lines,
         |l| l.is_blank,
         |_| false,
-        |l| is_box_or_rule_line(strip_optional_box_edges(l.raw.trim())),
+        |l| is_wide_box_rule_line(l.raw.trim()),
         |l| strip_optional_box_edges(l.raw.trim()),
     ) {
         lines.truncate(cut);
@@ -2416,6 +2416,20 @@ mod tests {
                 "banner={banner:?}"
             );
         }
+
+        // Empty blockquote line framed by Markdown `---` rules must anchor on Final conclusion.
+        let mut split_parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(14).unwrap(),
+            std::num::NonZeroU16::new(86).unwrap(),
+            0,
+        );
+        split_parser.process(
+            b"Intro\r\n---\r\n>\r\n> Quoted warning.\r\n---\r\nFinal conclusion.\x1b[7;1H",
+        );
+        assert_eq!(
+            extract_response_tail_anchor(split_parser.screen_mut()),
+            vec!["Final conclusion.".to_string()]
+        );
 
         // 2. Poisoned cached Swarm anchor is ignored and falls back to blank row 2 under row 1
         let parser_swarm = feed_screen(swarm_banner, ">");

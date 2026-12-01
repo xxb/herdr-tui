@@ -154,6 +154,7 @@ struct RawLine {
     is_turn_start: bool,
     is_shell_prompt: bool,
     is_timestamp: bool,
+    is_wide_box_rule: bool,
 }
 
 impl RawLine {
@@ -181,6 +182,7 @@ impl RawLine {
             is_turn_start: false,
             is_shell_prompt: false,
             is_timestamp: false,
+            is_wide_box_rule: false,
         }
     }
 
@@ -194,6 +196,16 @@ impl RawLine {
 
 fn is_box_or_rule_char(c: char) -> bool {
     c.is_whitespace() || ('\u{2500}'..='\u{257F}').contains(&c)
+}
+
+pub(crate) fn is_wide_box_rule_line(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed.chars().all(is_box_or_rule_char)
+        && trimmed
+            .chars()
+            .filter(|&c| ('\u{2500}'..='\u{257F}').contains(&c))
+            .count()
+            >= 16
 }
 
 pub(crate) fn is_box_or_rule_line(trimmed: &str) -> bool {
@@ -612,7 +624,7 @@ pub(crate) fn find_trailing_input_box_start<'a, T: 'a>(
     lines: &'a [T],
     is_blank: impl Fn(&T) -> bool,
     is_code: impl Fn(&T) -> bool,
-    is_rule: impl Fn(&T) -> bool,
+    is_wide_rule: impl Fn(&T) -> bool,
     unboxed_text: impl Fn(&'a T) -> &'a str,
 ) -> Option<usize> {
     let mut end = lines.len();
@@ -626,22 +638,22 @@ pub(crate) fn find_trailing_input_box_start<'a, T: 'a>(
     let min_idx = end.saturating_sub(10);
     for i in (min_idx..end).rev() {
         let line = &lines[i];
-        if is_code(line) || is_blank(line) || is_rule(line) {
+        if is_code(line) || is_blank(line) || is_wide_rule(line) {
             continue;
         }
         if !is_empty_input_prompt_text(unboxed_text(line).trim()) {
             continue;
         }
-        let has_rule_before = lines[..i]
+        let has_wide_rule_before = lines[..i]
             .iter()
             .rev()
             .find(|l| !is_blank(l))
-            .is_some_and(&is_rule);
-        let has_rule_after = lines[i + 1..end]
+            .is_some_and(&is_wide_rule);
+        let has_wide_rule_after = lines[i + 1..end]
             .iter()
             .find(|l| !is_blank(l))
-            .is_some_and(&is_rule);
-        if !has_rule_before && !has_rule_after {
+            .is_some_and(&is_wide_rule);
+        if !has_wide_rule_before || !has_wide_rule_after {
             continue;
         }
         let below = &lines[i + 1..end];
@@ -652,14 +664,35 @@ pub(crate) fn find_trailing_input_box_start<'a, T: 'a>(
         if non_blank_below > 6 {
             continue;
         }
-        if !below.is_empty() {
-            let has_footer_signal = below.iter().any(|l| {
-                !is_blank(l) && (is_rule(l) || is_trailing_chrome_text(unboxed_text(l).trim()))
-            });
-            let all_concise = below.iter().all(|l| {
-                is_blank(l) || is_rule(l) || unboxed_text(l).trim().chars().count() <= 160
-            });
-            if !has_footer_signal || !all_concise {
+        let non_rule_below: Vec<&str> = below
+            .iter()
+            .filter(|l| !is_blank(l) && !is_wide_rule(l))
+            .map(|l| unboxed_text(l).trim())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !non_rule_below.is_empty() {
+            if !non_rule_below
+                .last()
+                .is_some_and(|t| is_trailing_chrome_text(t))
+            {
+                continue;
+            }
+            let mut unrecognized = 0usize;
+            let mut valid = true;
+            for t in non_rule_below {
+                if !is_trailing_chrome_text(t) {
+                    unrecognized += 1;
+                    if unrecognized > 2
+                        || t.chars().count() > 120
+                        || is_agent_user_prompt(t)
+                        || t.starts_with('>')
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid {
                 continue;
             }
         }
@@ -983,7 +1016,7 @@ fn find_raw_trailing_input_box_start(lines: &[RawLine]) -> Option<usize> {
         lines,
         |l| matches!(l.kind, RawKind::Blank),
         |l| l.is_fence || l.is_code_body,
-        |l| matches!(l.kind, RawKind::Divider(_)) || is_box_or_rule_line(l.text().trim()),
+        |l| l.is_wide_box_rule,
         |l| l.text().trim(),
     )
 }
@@ -1181,6 +1214,7 @@ pub fn build_reader_doc_from_text_with_timestamps(
             && !is_fence
             && !is_code_body
             && matches!(&kind, RawKind::Text(s) if is_shell_prompt_line(s));
+        let is_wide_box_rule = !in_code_fence && is_wide_box_rule_line(raw.trim());
         parsed.push(RawLine {
             kind,
             is_fence,
@@ -1189,6 +1223,7 @@ pub fn build_reader_doc_from_text_with_timestamps(
             is_turn_start,
             is_shell_prompt,
             is_timestamp: false,
+            is_wide_box_rule,
         });
     }
 
@@ -1237,6 +1272,11 @@ pub fn build_reader_doc_from_text_with_timestamps(
         };
     }
 
+    let trailing_input_cut = find_raw_trailing_input_box_start(&parsed);
+    if let Some(cut) = trailing_input_cut {
+        parsed[cut].is_turn_start = false;
+    }
+
     if !clean_mode {
         let mut parsed_full = Vec::with_capacity(parsed.len() + 8);
         let mut saw_text = false;
@@ -1276,7 +1316,7 @@ pub fn build_reader_doc_from_text_with_timestamps(
         };
     }
 
-    if let Some(cut) = find_raw_trailing_input_box_start(&parsed) {
+    if let Some(cut) = trailing_input_cut {
         parsed.truncate(cut);
     }
     while parsed.last().is_some_and(|l| {
@@ -2013,9 +2053,12 @@ mod tests {
                 assert_eq!(line_text(&doc.lines[ts_idx - 1]), "Final answer line.");
                 if clean {
                     assert!(
-                        !doc.lines.iter().any(|l| line_text(l).contains("Swarm(")
-                            || line_text(l).contains("timer running")
-                            || line_text(l).contains("custom status badge")),
+                        !doc.lines.iter().any(|l| {
+                            let t = line_text(l);
+                            t.contains("Swarm(")
+                                || t.contains("timer running")
+                                || t.contains("custom status badge")
+                        }),
                         "Clean mode should strip trailing input-box banner"
                     );
                 }
@@ -2050,5 +2093,81 @@ mod tests {
             .lines
             .iter()
             .any(|l| line_text(l).contains("Actual quoted sentence from spec.")));
+
+        // Codex regression: empty `>` blockquote between ASCII `---` rules must keep following body.
+        let split_blockquote = concat!(
+            "> Summarize docs\n",
+            "Intro\n",
+            "---\n",
+            ">\n",
+            "> Quoted warning.\n",
+            "---\n",
+            "Final conclusion.\n",
+        );
+        let conclusion_entry = [crate::timestamps::ReplyTimestampEntry {
+            turn: 1,
+            completed_at_secs: base_secs + 60,
+            anchor_lines: vec!["Final conclusion.".to_string()],
+            ..Default::default()
+        }];
+        let doc_split = build_reader_doc_from_text_with_timestamps(
+            split_blockquote,
+            "antigravity",
+            true,
+            true,
+            None,
+            &conclusion_entry,
+            true,
+            base_secs + 120,
+            0,
+        );
+        assert!(doc_split
+            .lines
+            .iter()
+            .any(|l| line_text(l).contains("Quoted warning.")));
+        assert!(doc_split
+            .lines
+            .iter()
+            .any(|l| line_text(l).contains("Final conclusion.")));
+        let split_ts_idx = doc_split
+            .lines
+            .iter()
+            .position(|l| {
+                matches!(
+                    l,
+                    ReaderLineKind::Text(runs)
+                        if runs == &vec![(expected_ts.clone(), ReaderRunStyle::Timestamp)]
+                )
+            })
+            .expect("timestamp below Final conclusion.");
+        assert_eq!(
+            line_text(&doc_split.lines[split_ts_idx - 1]),
+            "Final conclusion."
+        );
+
+        // Wide Unicode rules without recognized trailing chrome must also preserve response prose.
+        let wide_prose = concat!(
+            "> Summarize docs\n",
+            "Intro\n",
+            "────────────────────\n",
+            ">\n",
+            "────────────────────\n",
+            "Final conclusion.\n",
+        );
+        let doc_wide_prose = build_reader_doc_from_text_with_timestamps(
+            wide_prose,
+            "antigravity",
+            true,
+            true,
+            None,
+            &conclusion_entry,
+            true,
+            base_secs + 120,
+            0,
+        );
+        assert!(doc_wide_prose
+            .lines
+            .iter()
+            .any(|l| line_text(l).contains("Final conclusion.")));
     }
 }
