@@ -70,10 +70,17 @@ impl QuotaMetric {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextUsage {
+    pub tokens: u64,
+    pub window: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentQuota {
     pub agent: AgentKind,
     pub metrics: Vec<QuotaMetric>,
+    pub context: Option<ContextUsage>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -81,6 +88,7 @@ pub struct AgySessionHint {
     pub conversation_id: Option<String>,
     pub cwd: Option<String>,
     pub title: Option<String>,
+    pub status_secs: Option<u64>,
 }
 
 type CacheKey = (AgentKind, Option<String>);
@@ -90,13 +98,17 @@ struct QuotaRequest {
     cache_key: CacheKey,
     kind: AgentKind,
     agy_hint: Option<AgySessionHint>,
+    generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum QuotaFetchOutcome {
     /// Definitive quota snapshot (possibly empty when credentials/files are absent or a session
     /// such as Freebuff has expired and must clear any previously cached metrics).
-    Authoritative(Vec<QuotaMetric>),
+    Authoritative {
+        metrics: Vec<QuotaMetric>,
+        context: Option<ContextUsage>,
+    },
     /// Local SQLite helper timed out or transiently failed; retain last-known-good cached metrics
     /// if present and retry shortly.
     TransientError,
@@ -112,6 +124,7 @@ struct CacheEntry {
 struct TrackerState {
     cache: HashMap<CacheKey, CacheEntry>,
     in_flight: HashSet<CacheKey>,
+    generations: HashMap<CacheKey, u64>,
 }
 
 pub struct UsageTracker {
@@ -183,9 +196,13 @@ impl UsageTracker {
                     let mut guard = state_bg.lock().unwrap();
                     guard.in_flight.remove(&req.cache_key);
                     let now = Instant::now();
+                    let cur_gen = guard.generations.get(&req.cache_key).copied().unwrap_or(0);
+                    let invalidated_midflight = cur_gen != req.generation;
                     let next_entry = match outcome {
-                        QuotaFetchOutcome::Authoritative(metrics) => {
-                            let ttl = if metrics.is_empty() {
+                        QuotaFetchOutcome::Authoritative { metrics, context } => {
+                            let ttl = if invalidated_midflight {
+                                Duration::ZERO
+                            } else if metrics.is_empty() && context.is_none() {
                                 EMPTY_RETRY_TTL
                             } else {
                                 normal_ttl
@@ -196,6 +213,7 @@ impl UsageTracker {
                                 quota: AgentQuota {
                                     agent: req.kind,
                                     metrics,
+                                    context: if invalidated_midflight { None } else { context },
                                 },
                             }
                         }
@@ -207,25 +225,45 @@ impl UsageTracker {
                             {
                                 CacheEntry {
                                     fetched_at: now,
-                                    ttl: EMPTY_RETRY_TTL,
-                                    quota: prev.quota.clone(),
+                                    ttl: if invalidated_midflight {
+                                        Duration::ZERO
+                                    } else {
+                                        EMPTY_RETRY_TTL
+                                    },
+                                    quota: AgentQuota {
+                                        agent: prev.quota.agent,
+                                        metrics: prev.quota.metrics.clone(),
+                                        context: if invalidated_midflight {
+                                            None
+                                        } else {
+                                            prev.quota.context
+                                        },
+                                    },
                                 }
                             } else {
                                 CacheEntry {
                                     fetched_at: now,
-                                    ttl: EMPTY_RETRY_TTL,
+                                    ttl: if invalidated_midflight {
+                                        Duration::ZERO
+                                    } else {
+                                        EMPTY_RETRY_TTL
+                                    },
                                     quota: AgentQuota {
                                         agent: req.kind,
                                         metrics: Vec::new(),
+                                        context: None,
                                     },
                                 }
                             }
                         }
                     };
                     if guard.cache.len() > 64 {
-                        guard.cache.retain(|_, entry| {
+                        let st = &mut *guard;
+                        st.cache.retain(|_, entry| {
                             entry.fetched_at.elapsed() < Duration::from_secs(600)
                         });
+                        st.generations
+                            .retain(|k, _| st.cache.contains_key(k) || st.in_flight.contains(k));
                     }
                     guard.cache.insert(req.cache_key, next_entry);
                 }
@@ -245,20 +283,36 @@ impl UsageTracker {
         self.revision.load(Ordering::Acquire)
     }
 
+    /// Expires cached usage/quota for `addr` immediately so the next turn refresh runs promptly
+    /// without flickering away existing metrics, while clearing any stale `context` snapshot.
+    pub fn invalidate_terminal(&self, addr: &str) {
+        let mut guard = self.state.lock().unwrap();
+        let keys: HashSet<CacheKey> = guard
+            .cache
+            .keys()
+            .chain(guard.in_flight.iter())
+            .filter(|k| k.1.as_deref() == Some(addr))
+            .cloned()
+            .collect();
+        for key in keys {
+            let next_gen = guard.generations.get(&key).copied().unwrap_or(0) + 1;
+            guard.generations.insert(key.clone(), next_gen);
+            if let Some(entry) = guard.cache.get_mut(&key) {
+                entry.ttl = Duration::ZERO;
+                entry.quota.context = None;
+            }
+        }
+    }
+
     pub fn focused_quota(&self, world: &World) -> Option<AgentQuota> {
         let addr = world.active_terminal_address_ref()?;
         let info = world.terminals.get(addr)?;
         let kind = detect_agent_from_terminal(info)?;
-        let (cache_key, agy_hint) = if kind == AgentKind::Antigravity {
-            (
-                (kind, Some(info.address.clone())),
-                Some(extract_agy_session_hint(info)),
-            )
-        } else {
-            ((kind, None), None)
-        };
+        let cache_key = (kind, Some(info.address.clone()));
+        let agy_hint = Some(extract_agy_session_hint(info));
 
         let mut enqueue = false;
+        let mut generation = 0u64;
         let cached = {
             let mut guard = self.state.lock().unwrap();
             let (entry_opt, expired) = match guard.cache.get(&cache_key) {
@@ -270,6 +324,7 @@ impl UsageTracker {
             };
             if expired && !guard.in_flight.contains(&cache_key) {
                 guard.in_flight.insert(cache_key.clone());
+                generation = guard.generations.get(&cache_key).copied().unwrap_or(0);
                 enqueue = true;
             }
             entry_opt
@@ -280,6 +335,7 @@ impl UsageTracker {
                 cache_key: cache_key.clone(),
                 kind,
                 agy_hint,
+                generation,
             };
             if self.req_tx.try_send(req).is_err() {
                 let mut guard = self.state.lock().unwrap();
@@ -290,6 +346,7 @@ impl UsageTracker {
         Some(cached.unwrap_or_else(|| AgentQuota {
             agent: kind,
             metrics: Vec::new(),
+            context: None,
         }))
     }
 }
@@ -331,10 +388,12 @@ fn extract_agy_session_hint(info: &TerminalInfo) -> AgySessionHint {
         let t = info.title.trim();
         (!t.is_empty()).then(|| t.to_string())
     };
+    let status_secs = info.status_ms.map(|ms| ms / 1000).filter(|&s| s > 0);
     AgySessionHint {
         conversation_id,
         cwd,
         title,
+        status_secs,
     }
 }
 
@@ -638,22 +697,56 @@ pub fn today_midnight_unix_secs(now_secs: u64, utc_offset_secs: i64) -> u64 {
 
 fn collect_quota_for_agent(
     kind: AgentKind,
-    agy_hint: Option<&AgySessionHint>,
+    hint: Option<&AgySessionHint>,
     cfg: &QuotaFileConfig,
     claude_cache: &mut ClaudeFileCache,
     agy_cache: &mut AgyFileCache,
 ) -> QuotaFetchOutcome {
     let now_secs = now_unix_secs();
     match kind {
-        AgentKind::Codex => QuotaFetchOutcome::Authoritative(collect_codex_metrics(now_secs)),
-        AgentKind::Claude => {
-            QuotaFetchOutcome::Authoritative(collect_claude_metrics(now_secs, cfg, claude_cache))
+        AgentKind::Codex => {
+            let (metrics, context) = collect_codex_metrics_and_context(now_secs, hint);
+            QuotaFetchOutcome::Authoritative { metrics, context }
         }
-        AgentKind::OpenCode => collect_opencode_metrics(now_secs, cfg),
-        AgentKind::Antigravity => QuotaFetchOutcome::Authoritative(collect_antigravity_metrics(
-            now_secs, agy_hint, agy_cache,
-        )),
-        AgentKind::Freebuff => QuotaFetchOutcome::Authoritative(collect_freebuff_metrics(now_secs)),
+        AgentKind::Claude => {
+            let (metrics, context) =
+                collect_claude_metrics_and_context(now_secs, cfg, claude_cache, hint);
+            QuotaFetchOutcome::Authoritative { metrics, context }
+        }
+        AgentKind::OpenCode => collect_opencode_metrics(now_secs, cfg, hint),
+        AgentKind::Antigravity => {
+            let (metrics, context) =
+                collect_antigravity_metrics_and_context(now_secs, hint, agy_cache);
+            QuotaFetchOutcome::Authoritative { metrics, context }
+        }
+        AgentKind::Freebuff => QuotaFetchOutcome::Authoritative {
+            metrics: collect_freebuff_metrics(now_secs),
+            context: None,
+        },
+    }
+}
+
+fn canonicalize_or_normalize_path(p: &str) -> PathBuf {
+    let trimmed = p.trim();
+    fs::canonicalize(trimmed).unwrap_or_else(|_| {
+        let stripped = trimmed.trim_end_matches(['/', '\\']);
+        if stripped.is_empty() && !trimmed.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(stripped)
+        }
+    })
+}
+
+type ContextFileRank = (bool, std::cmp::Reverse<u64>, u64, SystemTime);
+
+fn context_file_rank(eff_ts: u64, mtime: SystemTime, status_secs: Option<u64>) -> ContextFileRank {
+    match status_secs {
+        Some(target) => {
+            let diff = eff_ts.abs_diff(target);
+            (diff <= 3_600, std::cmp::Reverse(diff), eff_ts, mtime)
+        }
+        None => (false, std::cmp::Reverse(0), eff_ts, mtime),
     }
 }
 
@@ -814,28 +907,146 @@ fn codex_home_dir() -> Option<PathBuf> {
         .or_else(|| home_dir().map(|h| h.join(".codex")))
 }
 
-fn collect_codex_metrics(now_secs: u64) -> Vec<QuotaMetric> {
-    let Some(codex_home) = codex_home_dir() else {
-        return Vec::new();
-    };
-    let sessions_dir = codex_home.join("sessions");
-    collect_codex_metrics_from_sessions_dir(&sessions_dir, now_secs)
+fn read_codex_session_meta_cwd_and_window(path: &Path) -> Option<(PathBuf, Option<u64>)> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(64 * 1024));
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let val: Value = serde_json::from_str(line.trim()).ok()?;
+    let payload = val.get("payload").unwrap_or(&val);
+    let cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())?;
+    let meta_window = payload
+        .get("context_window")
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0);
+    Some((canonicalize_or_normalize_path(cwd), meta_window))
 }
 
-fn collect_opencode_metrics(_now_secs: u64, cfg: &QuotaFileConfig) -> QuotaFetchOutcome {
+pub fn collect_codex_context_from_sessions_dir(
+    sessions_dir: &Path,
+    cwd: &str,
+    status_secs: Option<u64>,
+    now_secs: u64,
+) -> Option<ContextUsage> {
+    if !sessions_dir.is_dir() || cwd.trim().is_empty() {
+        return None;
+    }
+    let target_cwd = canonicalize_or_normalize_path(cwd);
+    let min_mtime = UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(7 * 86_400));
+    let mut files = Vec::new();
+    collect_recursive_files(sessions_dir, "jsonl", Some(min_mtime), &mut files);
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut best: Option<(ContextFileRank, ContextUsage)> = None;
+    for (mtime, path) in files.into_iter().take(32) {
+        let Some((sess_cwd, meta_window)) = read_codex_session_meta_cwd_and_window(&path) else {
+            continue;
+        };
+        if sess_cwd != target_cwd {
+            continue;
+        }
+        let Some(tail) = read_tail_string(&path, 256 * 1024) else {
+            continue;
+        };
+        let mtime_secs = mtime
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        for line in tail.lines().rev() {
+            if !line.contains("\"token_count\"") && !line.contains("\"last_token_usage\"") {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(payload) = val.get("payload") else {
+                continue;
+            };
+            let is_tc = payload.get("type").and_then(Value::as_str) == Some("token_count")
+                || payload.get("info").is_some();
+            if !is_tc {
+                continue;
+            }
+            let Some(info) = payload.get("info").filter(|v| v.is_object()) else {
+                continue;
+            };
+            let Some(tokens) = info
+                .get("last_token_usage")
+                .and_then(|l| l.get("input_tokens"))
+                .and_then(Value::as_u64)
+                .filter(|&t| t > 0)
+            else {
+                continue;
+            };
+            let window = info
+                .get("model_context_window")
+                .and_then(Value::as_u64)
+                .filter(|&w| w > 0)
+                .or(meta_window);
+            let event_ts = val
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(parse_utc_iso8601_secs)
+                .or_else(|| val.get("timestamp").and_then(Value::as_u64));
+            let eff_ts = event_ts.unwrap_or(mtime_secs);
+            let rank = context_file_rank(eff_ts, mtime, status_secs);
+            if best.as_ref().is_none_or(|(prev, _)| rank > *prev) {
+                best = Some((rank, ContextUsage { tokens, window }));
+            }
+            break;
+        }
+    }
+    best.map(|(_, ctx)| ctx)
+}
+
+fn collect_codex_metrics_and_context(
+    now_secs: u64,
+    hint: Option<&AgySessionHint>,
+) -> (Vec<QuotaMetric>, Option<ContextUsage>) {
+    let Some(codex_home) = codex_home_dir() else {
+        return (Vec::new(), None);
+    };
+    let sessions_dir = codex_home.join("sessions");
+    let metrics = collect_codex_metrics_from_sessions_dir(&sessions_dir, now_secs);
+    let context = hint.and_then(|h| h.cwd.as_deref()).and_then(|cwd| {
+        collect_codex_context_from_sessions_dir(
+            &sessions_dir,
+            cwd,
+            hint.and_then(|h| h.status_secs),
+            now_secs,
+        )
+    });
+    (metrics, context)
+}
+
+fn collect_opencode_metrics(
+    _now_secs: u64,
+    cfg: &QuotaFileConfig,
+    hint: Option<&AgySessionHint>,
+) -> QuotaFetchOutcome {
     let Some(home) = home_dir() else {
-        return QuotaFetchOutcome::Authoritative(Vec::new());
+        return QuotaFetchOutcome::Authoritative {
+            metrics: Vec::new(),
+            context: None,
+        };
     };
     let db_path = home.join(".local/share/opencode/opencode.db");
     if !db_path.is_file() {
-        return QuotaFetchOutcome::Authoritative(Vec::new());
+        return QuotaFetchOutcome::Authoritative {
+            metrics: Vec::new(),
+            context: None,
+        };
     }
     let daily_limit = cfg.opencode_daily_requests.unwrap_or(200).max(1);
     let limit_5h = cfg.opencode_5h_requests.unwrap_or(80).max(1);
 
     let script = r#"
-import sqlite3, json, sys, time, datetime
+import sqlite3, json, sys, time, datetime, os
 db_path = sys.argv[1]
+cwd_arg = sys.argv[2] if len(sys.argv) > 2 else ""
 now_ms = int(time.time() * 1000)
 now_dt = datetime.datetime.now()
 midnight_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -863,12 +1074,54 @@ for ts, raw in rows:
     if ts >= five_h_ms:
         five_reqs += 1
         five_toks += t
-print(json.dumps({"day_reqs": day_reqs, "day_toks": day_toks, "five_reqs": five_reqs, "five_toks": five_toks}))
+
+context_tokens = None
+if cwd_arg.strip():
+    try:
+        norm_cwd = os.path.realpath(cwd_arg.strip())
+        sess_cols = {r[1] for r in conn.execute("PRAGMA table_info(session)").fetchall()}
+        msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(session_message)").fetchall()}
+        if {"id", "directory"}.issubset(sess_cols) and {"session_id", "type", "time_created", "data"}.issubset(msg_cols):
+            order_col = "time_updated" if "time_updated" in sess_cols else ("time_created" if "time_created" in sess_cols else "id")
+            sess_ids = [
+                sid for sid, d in conn.execute(f"SELECT id, directory FROM session ORDER BY {order_col} DESC").fetchall()
+                if isinstance(d, str) and d.strip() and os.path.realpath(d.strip()) == norm_cwd
+            ]
+            for sid in sess_ids[:8]:
+                msg_rows = conn.execute(
+                    "SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 5",
+                    (sid,),
+                ).fetchall()
+                for (raw,) in msg_rows:
+                    try:
+                        d = json.loads(raw)
+                    except Exception:
+                        continue
+                    toks_obj = d.get("tokens") or {}
+                    if not isinstance(toks_obj, dict):
+                        continue
+                    cache = toks_obj.get("cache") if isinstance(toks_obj.get("cache"), dict) else {}
+                    ctx = int(toks_obj.get("input") or 0) + int(cache.get("read") or toks_obj.get("cache_read") or 0) + int(cache.get("write") or toks_obj.get("cache_write") or 0)
+                    if ctx > 0:
+                        context_tokens = ctx
+                        break
+                if context_tokens:
+                    break
+    except Exception:
+        pass
+
+print(json.dumps({"day_reqs": day_reqs, "day_toks": day_toks, "five_reqs": five_reqs, "five_toks": five_toks, "context_tokens": context_tokens}))
 "#;
 
+    let cwd_arg = hint.and_then(|h| h.cwd.as_deref()).unwrap_or("");
     let Some(stdout) = run_command_stdout_with_timeout(
         "python3",
-        [OsStr::new("-c"), OsStr::new(script), db_path.as_os_str()],
+        [
+            OsStr::new("-c"),
+            OsStr::new(script),
+            db_path.as_os_str(),
+            OsStr::new(cwd_arg),
+        ],
         QUOTA_LOCAL_HELPER_TIMEOUT,
     ) else {
         return QuotaFetchOutcome::TransientError;
@@ -880,30 +1133,41 @@ print(json.dumps({"day_reqs": day_reqs, "day_toks": day_toks, "five_reqs": five_
     let day_toks = val.get("day_toks").and_then(Value::as_u64).unwrap_or(0);
     let five_reqs = val.get("five_reqs").and_then(Value::as_u64).unwrap_or(0);
     let five_toks = val.get("five_toks").and_then(Value::as_u64).unwrap_or(0);
+    let context = val
+        .get("context_tokens")
+        .and_then(Value::as_u64)
+        .filter(|&t| t > 0)
+        .map(|tokens| ContextUsage {
+            tokens,
+            window: None,
+        });
 
     let day_used_pct = ((day_reqs as f64 / daily_limit as f64) * 100.0).clamp(0.0, 100.0);
     let five_used_pct = ((five_reqs as f64 / limit_5h as f64) * 100.0).clamp(0.0, 100.0);
 
-    QuotaFetchOutcome::Authoritative(vec![
-        QuotaMetric {
-            window_label: "今日".to_string(),
-            remaining_percent: (100.0 - day_used_pct).clamp(0.0, 100.0),
-            value_text: None,
-            detail: Some(format!(
-                "{day_reqs}/{daily_limit} · {}",
-                format_tokens(day_toks)
-            )),
-        },
-        QuotaMetric {
-            window_label: "5h".to_string(),
-            remaining_percent: (100.0 - five_used_pct).clamp(0.0, 100.0),
-            value_text: None,
-            detail: Some(format!(
-                "{five_reqs}/{limit_5h} · {}",
-                format_tokens(five_toks)
-            )),
-        },
-    ])
+    QuotaFetchOutcome::Authoritative {
+        metrics: vec![
+            QuotaMetric {
+                window_label: "今日".to_string(),
+                remaining_percent: (100.0 - day_used_pct).clamp(0.0, 100.0),
+                value_text: None,
+                detail: Some(format!(
+                    "{day_reqs}/{daily_limit} · {}",
+                    format_tokens(day_toks)
+                )),
+            },
+            QuotaMetric {
+                window_label: "5h".to_string(),
+                remaining_percent: (100.0 - five_used_pct).clamp(0.0, 100.0),
+                value_text: None,
+                detail: Some(format!(
+                    "{five_reqs}/{limit_5h} · {}",
+                    format_tokens(five_toks)
+                )),
+            },
+        ],
+        context,
+    }
 }
 
 type ClaudeFileEntry = (SystemTime, u64, Vec<(String, u64, u64)>);
@@ -993,6 +1257,100 @@ fn parse_claude_file_records(
             .map(|(k, (ts, t))| (k, ts, t))
             .collect(),
     )
+}
+
+fn read_claude_head_cwd(path: &Path) -> Option<PathBuf> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(64 * 1024));
+    let mut line = String::new();
+    for _ in 0..16 {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        if !line.contains("\"cwd\"") {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if let Some(cwd) = val
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(canonicalize_or_normalize_path(cwd));
+            }
+        }
+    }
+    None
+}
+
+fn parse_claude_file_tail_context(
+    path: &Path,
+    target_cwd: &Path,
+    mtime_secs: u64,
+) -> Option<(u64, ContextUsage)> {
+    let tail = read_tail_string(path, 256 * 1024)?;
+    let mut head_cwd_loaded = false;
+    let mut head_cwd: Option<PathBuf> = None;
+
+    for line in tail.lines().rev() {
+        if !line.contains("\"usage\"") {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let line_cwd = obj
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(canonicalize_or_normalize_path);
+        let matches_cwd = if let Some(ref lc) = line_cwd {
+            lc == target_cwd
+        } else {
+            if !head_cwd_loaded {
+                head_cwd = read_claude_head_cwd(path);
+                head_cwd_loaded = true;
+            }
+            head_cwd.as_deref() == Some(target_cwd)
+        };
+        if !matches_cwd {
+            continue;
+        }
+        let msg = obj.get("message");
+        let Some(u) = msg
+            .and_then(|m| m.get("usage"))
+            .or_else(|| obj.get("usage"))
+            .filter(|v| v.is_object())
+        else {
+            continue;
+        };
+        let tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
+            + u.get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+            + u.get("cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+        if tokens == 0 {
+            continue;
+        }
+        let ts = obj
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_utc_iso8601_secs)
+            .or_else(|| obj.get("timestamp").and_then(Value::as_u64))
+            .unwrap_or(mtime_secs);
+        return Some((
+            ts,
+            ContextUsage {
+                tokens,
+                window: None,
+            },
+        ));
+    }
+    None
 }
 
 #[allow(dead_code)]
@@ -1127,16 +1485,59 @@ pub fn collect_claude_metrics_from_dir_cached(
     ]
 }
 
-fn collect_claude_metrics(
+pub fn collect_claude_context_from_dir(
+    projects_dir: &Path,
+    cwd: &str,
+    status_secs: Option<u64>,
+    now_secs: u64,
+) -> Option<ContextUsage> {
+    if !projects_dir.is_dir() || cwd.trim().is_empty() {
+        return None;
+    }
+    let target_cwd = canonicalize_or_normalize_path(cwd);
+    let min_mtime = UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(7 * 86_400));
+    let mut files = Vec::new();
+    collect_recursive_files(projects_dir, "jsonl", Some(min_mtime), &mut files);
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut best: Option<(ContextFileRank, ContextUsage)> = None;
+    for (mtime, path) in files.into_iter().take(32) {
+        let mtime_secs = mtime
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(now_secs);
+        let Some((eff_ts, ctx)) = parse_claude_file_tail_context(&path, &target_cwd, mtime_secs)
+        else {
+            continue;
+        };
+        let rank = context_file_rank(eff_ts, mtime, status_secs);
+        if best.as_ref().is_none_or(|(prev, _)| rank > *prev) {
+            best = Some((rank, ctx));
+        }
+    }
+    best.map(|(_, ctx)| ctx)
+}
+
+fn collect_claude_metrics_and_context(
     now_secs: u64,
     cfg: &QuotaFileConfig,
     cache: &mut ClaudeFileCache,
-) -> Vec<QuotaMetric> {
+    hint: Option<&AgySessionHint>,
+) -> (Vec<QuotaMetric>, Option<ContextUsage>) {
     let Some(home) = home_dir() else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let projects_dir = home.join(".claude/projects");
-    collect_claude_metrics_from_dir_cached(&projects_dir, now_secs, cfg, cache)
+    let metrics = collect_claude_metrics_from_dir_cached(&projects_dir, now_secs, cfg, cache);
+    let context = hint.and_then(|h| h.cwd.as_deref()).and_then(|cwd| {
+        collect_claude_context_from_dir(
+            &projects_dir,
+            cwd,
+            hint.and_then(|h| h.status_secs),
+            now_secs,
+        )
+    });
+    (metrics, context)
 }
 
 #[derive(serde::Deserialize)]
@@ -1156,6 +1557,7 @@ struct AgyTranscriptLine<'a> {
     timestamp: Option<AgyTimestamp<'a>>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
 }
 
 fn extract_agy_timestamp(ts: Option<AgyTimestamp<'_>>) -> Option<u64> {
@@ -1165,7 +1567,7 @@ fn extract_agy_timestamp(ts: Option<AgyTimestamp<'_>>) -> Option<u64> {
     }
 }
 
-fn parse_antigravity_transcript_step(line: &str) -> Option<(u64, u64)> {
+fn parse_antigravity_transcript_step(line: &str) -> Option<(u64, u64, u64)> {
     if !line.contains("\"PLANNER_RESPONSE\"") {
         return None;
     }
@@ -1175,11 +1577,12 @@ fn parse_antigravity_transcript_step(line: &str) -> Option<(u64, u64)> {
     }
     let ts = extract_agy_timestamp(parsed.created_at)
         .or_else(|| extract_agy_timestamp(parsed.timestamp))?;
-    let tokens = parsed
-        .input_tokens
-        .unwrap_or(0)
-        .saturating_add(parsed.output_tokens.unwrap_or(0));
-    Some((ts, tokens))
+    let in_toks = parsed.input_tokens.unwrap_or(0);
+    let out_toks = parsed.output_tokens.unwrap_or(0);
+    let cache_read = parsed.cache_read_tokens.unwrap_or(0);
+    let billable = in_toks.saturating_add(out_toks);
+    let context = in_toks.saturating_add(cache_read);
+    Some((ts, billable, context))
 }
 
 #[cfg(test)]
@@ -1191,7 +1594,7 @@ pub fn count_antigravity_transcript_steps_in_str(
     let mut steps_5h = 0u64;
     let mut steps_day = 0u64;
     for line in text.lines() {
-        let Some((ts, _)) = parse_antigravity_transcript_step(line) else {
+        let Some((ts, _, _)) = parse_antigravity_transcript_step(line) else {
             continue;
         };
         if ts >= midnight_secs {
@@ -1204,14 +1607,14 @@ pub fn count_antigravity_transcript_steps_in_str(
     (steps_5h, steps_day)
 }
 
-type AgyFileEntry = (SystemTime, u64, Vec<(u64, u64)>);
+type AgyFileEntry = (SystemTime, u64, Vec<(u64, u64, u64)>);
 
 #[derive(Default)]
 pub struct AgyFileCache {
     entries: HashMap<PathBuf, AgyFileEntry>,
 }
 
-fn parse_antigravity_transcript_file_records(path: &Path) -> Option<Vec<(u64, u64)>> {
+fn parse_antigravity_transcript_file_records(path: &Path) -> Option<Vec<(u64, u64, u64)>> {
     let file = File::open(path).ok()?;
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
@@ -1233,29 +1636,86 @@ fn parse_antigravity_transcript_file_records(path: &Path) -> Option<Vec<(u64, u6
     Some(records)
 }
 
-pub fn resolve_antigravity_session_ids(agy_root: &Path, hint: &AgySessionHint) -> HashSet<String> {
-    let fallback_ids = || {
-        let mut set = HashSet::new();
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedAgySession {
+    pub root_id: Option<String>,
+    pub all_ids: HashSet<String>,
+}
+
+pub fn resolve_antigravity_session_with_root(
+    agy_root: &Path,
+    hint: &AgySessionHint,
+) -> ResolvedAgySession {
+    let fallback = || {
+        let mut all_ids = HashSet::new();
+        let mut root_id = None;
         if let Some(id) = hint
             .conversation_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            set.insert(id.to_string());
+            root_id = Some(id.to_string());
+            all_ids.insert(id.to_string());
         }
-        set
+        ResolvedAgySession { root_id, all_ids }
     };
 
     let db_path = agy_root.join("conversation_summaries.db");
     if !db_path.is_file() {
-        return fallback_ids();
+        return fallback();
     }
 
     let script = r#"
-import json, os, sqlite3, sys, urllib.parse
+import datetime, json, os, re, sqlite3, sys, urllib.parse
 
-db_path, explicit_id, cwd_arg, title_arg = sys.argv[1:5]
+db_path, explicit_id, cwd_arg, title_arg, target_secs_arg = sys.argv[1:6]
+target_secs = None
+if target_secs_arg.strip():
+    try:
+        target_secs = int(target_secs_arg.strip())
+    except ValueError:
+        target_secs = None
+
+def parse_ts_secs(s):
+    if not s:
+        return 0
+    txt = str(s).strip().replace("Z", "+00:00")
+    txt = re.sub(r"\.\d+", "", txt)
+    try:
+        dt = datetime.datetime.fromisoformat(txt)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        return 0
+
+def read_last_event_ts(tp):
+    try:
+        sz = os.path.getsize(tp)
+        with open(tp, "rb") as f:
+            if sz > 65536:
+                f.seek(sz - 65536)
+            chunk = f.read().decode("utf-8", "replace")
+        for line in reversed(chunk.splitlines()):
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                obj = json.loads(s)
+            except Exception:
+                continue
+            val = obj.get("created_at") if obj.get("created_at") is not None else obj.get("timestamp")
+            if isinstance(val, (int, float)) and val > 0:
+                return int(val)
+            if isinstance(val, str):
+                ts = parse_ts_secs(val)
+                if ts > 0:
+                    return ts
+    except OSError:
+        pass
+    return 0
+
 conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
 rows = conn.execute(
     "SELECT conversation_id, title, workspace_uris, parent_conversation_id, not_fully_idle, last_modified_time "
@@ -1317,7 +1777,20 @@ if target_id is None:
             tier = 1
         else:
             continue
-        score = (tier, active, lmt, cid)
+        if target_secs is not None:
+            tp = os.path.join(os.path.dirname(db_path), "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+            ev_ts = read_last_event_ts(tp)
+            if ev_ts == 0:
+                try:
+                    ev_ts = int(os.path.getmtime(tp))
+                except OSError:
+                    ev_ts = 0
+            eff_ts = max(parse_ts_secs(lmt), ev_ts)
+            diff = abs(eff_ts - target_secs) if eff_ts > 0 else 10**12
+            close = 1 if diff <= 3600 else 0
+            score = (tier, close, -diff, active, lmt, cid)
+        else:
+            score = (tier, active, lmt, cid)
         if best is None or score > best[0]:
             best = (score, cid)
     if best is not None:
@@ -1334,12 +1807,13 @@ if target_id:
             if ch not in seen:
                 seen.add(ch)
                 queue.append(ch)
-print(json.dumps(out))
+print(json.dumps({"root": target_id, "ids": out}))
 "#;
 
     let explicit_arg = hint.conversation_id.as_deref().unwrap_or("");
     let cwd_arg = hint.cwd.as_deref().unwrap_or("");
     let title_arg = hint.title.as_deref().unwrap_or("");
+    let target_secs_arg = hint.status_secs.map(|s| s.to_string()).unwrap_or_default();
     let Some(stdout) = run_command_stdout_with_timeout(
         "python3",
         [
@@ -1349,18 +1823,39 @@ print(json.dumps(out))
             OsStr::new(explicit_arg),
             OsStr::new(cwd_arg),
             OsStr::new(title_arg),
+            OsStr::new(&target_secs_arg),
         ],
         QUOTA_LOCAL_HELPER_TIMEOUT,
     ) else {
-        return fallback_ids();
+        return fallback();
     };
-    let Ok(ids) = serde_json::from_str::<Vec<String>>(stdout.trim()) else {
-        return fallback_ids();
+    let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) else {
+        return fallback();
     };
-    ids.into_iter()
-        .map(|s| s.trim().to_string())
+    let root_id = val
+        .get("root")
+        .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .collect()
+        .map(String::from);
+    let all_ids = val
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    ResolvedAgySession { root_id, all_ids }
+}
+
+#[cfg(test)]
+pub fn resolve_antigravity_session_ids(agy_root: &Path, hint: &AgySessionHint) -> HashSet<String> {
+    resolve_antigravity_session_with_root(agy_root, hint).all_ids
 }
 
 fn antigravity_window_metric(label: &str, steps: u64, tokens: u64) -> QuotaMetric {
@@ -1377,15 +1872,16 @@ fn antigravity_window_metric(label: &str, steps: u64, tokens: u64) -> QuotaMetri
     }
 }
 
-pub fn collect_antigravity_metrics_from_brain_dir_cached(
+pub fn collect_antigravity_metrics_and_context_from_brain_dir_cached(
     brain_dir: &Path,
     now_secs: u64,
     utc_offset_secs: i64,
+    root_id: Option<&str>,
     session_ids: &HashSet<String>,
     cache: &mut AgyFileCache,
-) -> Vec<QuotaMetric> {
+) -> (Vec<QuotaMetric>, Option<ContextUsage>) {
     if !brain_dir.is_dir() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
 
     let cut_5h = now_secs.saturating_sub(5 * 3_600);
@@ -1411,19 +1907,21 @@ pub fn collect_antigravity_metrics_from_brain_dir_cached(
     let mut toks_7d = 0u64;
     let mut steps_30d = 0u64;
     let mut toks_30d = 0u64;
+    let mut root_context_tokens: Option<u64> = None;
 
     if let Ok(entries) = fs::read_dir(brain_dir) {
         for entry in entries.flatten() {
             let conv_id = entry.file_name();
             let conv_id_str = conv_id.to_string_lossy();
             let is_session = session_ids.contains(conv_id_str.as_ref());
+            let is_root = root_id.is_some_and(|r| r == conv_id_str.as_ref());
             let log_path = entry.path().join(".system_generated/logs/transcript.jsonl");
             let Ok(meta) = fs::metadata(&log_path) else {
                 continue;
             };
             let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
             let file_len = meta.len();
-            if !is_session && min_mtime.is_some_and(|m| mtime < m) {
+            if !(is_session || is_root) && min_mtime.is_some_and(|m| mtime < m) {
                 continue;
             }
             let records = match cache.entries.get(&log_path) {
@@ -1443,7 +1941,17 @@ pub fn collect_antigravity_metrics_from_brain_dir_cached(
                 }
             };
 
-            for &(ts, toks) in records {
+            if is_root {
+                if let Some(ctx) = records
+                    .iter()
+                    .rev()
+                    .find_map(|&(_, _, c)| (c > 0).then_some(c))
+                {
+                    root_context_tokens = Some(ctx);
+                }
+            }
+
+            for &(ts, toks, _ctx) in records {
                 if is_session {
                     sess_steps += 1;
                     sess_toks = sess_toks.saturating_add(toks);
@@ -1476,30 +1984,54 @@ pub fn collect_antigravity_metrics_from_brain_dir_cached(
     out.push(antigravity_window_metric("今日", steps_day, toks_day));
     out.push(antigravity_window_metric("7d", steps_7d, toks_7d));
     out.push(antigravity_window_metric("30d", steps_30d, toks_30d));
-    out
+    let context = root_context_tokens.map(|tokens| ContextUsage {
+        tokens,
+        window: None,
+    });
+    (out, context)
 }
 
-fn collect_antigravity_metrics(
+#[cfg(test)]
+pub fn collect_antigravity_metrics_from_brain_dir_cached(
+    brain_dir: &Path,
+    now_secs: u64,
+    utc_offset_secs: i64,
+    session_ids: &HashSet<String>,
+    cache: &mut AgyFileCache,
+) -> Vec<QuotaMetric> {
+    collect_antigravity_metrics_and_context_from_brain_dir_cached(
+        brain_dir,
+        now_secs,
+        utc_offset_secs,
+        None,
+        session_ids,
+        cache,
+    )
+    .0
+}
+
+fn collect_antigravity_metrics_and_context(
     now_secs: u64,
     hint: Option<&AgySessionHint>,
     cache: &mut AgyFileCache,
-) -> Vec<QuotaMetric> {
+) -> (Vec<QuotaMetric>, Option<ContextUsage>) {
     let Some(home) = home_dir() else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let agy_root = home.join(".gemini/antigravity-cli");
     let brain_dir = agy_root.join("brain");
     if !brain_dir.is_dir() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
-    let session_ids = hint
-        .map(|h| resolve_antigravity_session_ids(&agy_root, h))
+    let resolved = hint
+        .map(|h| resolve_antigravity_session_with_root(&agy_root, h))
         .unwrap_or_default();
-    collect_antigravity_metrics_from_brain_dir_cached(
+    collect_antigravity_metrics_and_context_from_brain_dir_cached(
         &brain_dir,
         now_secs,
         local_utc_offset_secs(),
-        &session_ids,
+        resolved.root_id.as_deref(),
+        &resolved.all_ids,
         cache,
     )
 }
@@ -1900,6 +2432,7 @@ conn.commit()
             conversation_id: None,
             cwd: Some(proj_a.to_string_lossy().into_owned()),
             title: Some("✳ Old Session · agy".to_string()),
+            status_secs: None,
         };
         let ids_title = resolve_antigravity_session_ids(&tmp_dir, &title_hint);
         assert_eq!(ids_title, HashSet::from(["conv_idle_a".to_string()]));
@@ -1909,6 +2442,7 @@ conn.commit()
             conversation_id: None,
             cwd: Some(proj_a.to_string_lossy().into_owned()),
             title: Some("agy".to_string()),
+            status_secs: None,
         };
         let ids_cwd = resolve_antigravity_session_ids(&tmp_dir, &cwd_hint);
         assert_eq!(
@@ -1926,6 +2460,7 @@ conn.commit()
             conversation_id: None,
             cwd: Some(proj_a_sub.to_string_lossy().into_owned()),
             title: None,
+            status_secs: None,
         };
         let ids_sub = resolve_antigravity_session_ids(&tmp_dir, &sub_hint);
         assert!(ids_sub.contains("conv_active_a"));
@@ -1935,6 +2470,7 @@ conn.commit()
             conversation_id: None,
             cwd: Some(unrelated.to_string_lossy().into_owned()),
             title: Some("zsh".to_string()),
+            status_secs: None,
         };
         assert!(resolve_antigravity_session_ids(&tmp_dir, &none_hint).is_empty());
 
@@ -2294,24 +2830,35 @@ conn.commit()
                     if conv == "conv-a" {
                         let _ = agy_started_tx.send(());
                         let _ = unblock_agy_rx.recv_timeout(Duration::from_secs(3));
-                        QuotaFetchOutcome::Authoritative(vec![QuotaMetric::usage(
-                            "会话", "10M", None,
-                        )])
+                        QuotaFetchOutcome::Authoritative {
+                            metrics: vec![QuotaMetric::usage("会话", "10M", None)],
+                            context: Some(ContextUsage {
+                                tokens: 120_000,
+                                window: None,
+                            }),
+                        }
                     } else {
-                        QuotaFetchOutcome::Authoritative(vec![QuotaMetric::usage(
-                            "会话", "25M", None,
-                        )])
+                        QuotaFetchOutcome::Authoritative {
+                            metrics: vec![QuotaMetric::usage("会话", "25M", None)],
+                            context: None,
+                        }
                     }
                 }
                 AgentKind::Codex => {
                     let n = codex_calls_bg.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
-                        QuotaFetchOutcome::Authoritative(vec![QuotaMetric {
-                            window_label: "5h".to_string(),
-                            remaining_percent: 83.0,
-                            value_text: None,
-                            detail: None,
-                        }])
+                        QuotaFetchOutcome::Authoritative {
+                            metrics: vec![QuotaMetric {
+                                window_label: "5h".to_string(),
+                                remaining_percent: 83.0,
+                                value_text: None,
+                                detail: None,
+                            }],
+                            context: Some(ContextUsage {
+                                tokens: 22_000,
+                                window: Some(475_000),
+                            }),
+                        }
                     } else {
                         QuotaFetchOutcome::TransientError
                     }
@@ -2319,18 +2866,27 @@ conn.commit()
                 AgentKind::Freebuff => {
                     let n = fb_calls_bg.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
-                        QuotaFetchOutcome::Authoritative(vec![QuotaMetric {
-                            window_label: "会话".to_string(),
-                            remaining_percent: 75.0,
-                            value_text: None,
-                            detail: None,
-                        }])
+                        QuotaFetchOutcome::Authoritative {
+                            metrics: vec![QuotaMetric {
+                                window_label: "会话".to_string(),
+                                remaining_percent: 75.0,
+                                value_text: None,
+                                detail: None,
+                            }],
+                            context: None,
+                        }
                     } else {
                         // Session expired -> authoritative empty result must clear cached metrics
-                        QuotaFetchOutcome::Authoritative(Vec::new())
+                        QuotaFetchOutcome::Authoritative {
+                            metrics: Vec::new(),
+                            context: None,
+                        }
                     }
                 }
-                _ => QuotaFetchOutcome::Authoritative(Vec::new()),
+                _ => QuotaFetchOutcome::Authoritative {
+                    metrics: Vec::new(),
+                    context: None,
+                },
             },
             move || {
                 let _ = done_tx.send(());
@@ -2356,6 +2912,25 @@ conn.commit()
         let populated_agy = tracker.focused_quota(&world_agy).unwrap();
         assert_eq!(populated_agy.metrics.len(), 1);
         assert_eq!(populated_agy.metrics[0].value_text.as_deref(), Some("10M"));
+        assert_eq!(
+            populated_agy.context,
+            Some(ContextUsage {
+                tokens: 120_000,
+                window: None
+            })
+        );
+
+        // invalidate_terminal clears stale context immediately while retaining metrics and triggering refresh
+        tracker.invalidate_terminal("t_codex");
+        let invalidated_codex = tracker.focused_quota(&world_codex).unwrap();
+        assert_eq!(invalidated_codex.metrics.len(), 1);
+        assert_eq!(invalidated_codex.metrics[0].remaining_percent, 83.0);
+        assert_eq!(invalidated_codex.context, None);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(codex_calls.load(Ordering::SeqCst), 2);
+        let retained_codex = tracker.focused_quota(&world_codex).unwrap();
+        assert_eq!(retained_codex.metrics.len(), 1);
+        assert_eq!(retained_codex.metrics[0].remaining_percent, 83.0);
 
         // Second Antigravity pane caches independently by terminal address
         let _ = tracker.focused_quota(&world_agy_b);
@@ -2373,24 +2948,6 @@ conn.commit()
             Some("10M")
         );
 
-        let populated_codex = tracker.focused_quota(&world_codex).unwrap();
-        assert_eq!(populated_codex.metrics.len(), 1);
-        assert_eq!(populated_codex.metrics[0].remaining_percent, 83.0);
-
-        // TransientError on Codex retains 83%
-        {
-            let mut guard = tracker.state.lock().unwrap();
-            if let Some(entry) = guard.cache.get_mut(&(AgentKind::Codex, None)) {
-                entry.ttl = Duration::ZERO;
-            }
-        }
-        let _ = tracker.focused_quota(&world_codex);
-        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(codex_calls.load(Ordering::SeqCst), 2);
-        let retained_codex = tracker.focused_quota(&world_codex).unwrap();
-        assert_eq!(retained_codex.metrics.len(), 1);
-        assert_eq!(retained_codex.metrics[0].remaining_percent, 83.0);
-
         // Authoritative empty on Freebuff (expired session) clears cached metrics immediately
         let _ = tracker.focused_quota(&world_freebuff);
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -2400,7 +2957,10 @@ conn.commit()
         );
         {
             let mut guard = tracker.state.lock().unwrap();
-            if let Some(entry) = guard.cache.get_mut(&(AgentKind::Freebuff, None)) {
+            if let Some(entry) = guard
+                .cache
+                .get_mut(&(AgentKind::Freebuff, Some("t_fb".to_string())))
+            {
                 entry.ttl = Duration::ZERO;
             }
         }
@@ -2423,5 +2983,198 @@ conn.commit()
         assert_eq!(render_eink_progress_bar(100.0, 8), "████████");
         assert_eq!(render_eink_progress_bar(140.0, 4), "████");
         assert_eq!(render_eink_progress_bar(-10.0, 4), "────");
+    }
+
+    #[test]
+    fn collects_local_context_usage_for_antigravity_codex_and_claude_strictly_by_cwd_and_root() {
+        use std::io::Write;
+
+        let now_secs = now_unix_secs().max(40 * 86_400);
+        let tmp_dir = std::env::temp_dir().join(format!("hct_test_ctx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let proj_a = tmp_dir.join("proj_a");
+        let proj_b = tmp_dir.join("proj_b");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+
+        // 1. Antigravity: root context = input + cache_read, ignoring subagent & using status_secs tie-break
+        let agy_root = tmp_dir.join("agy_root");
+        let agy_brain = agy_root.join("brain");
+        fs::create_dir_all(agy_brain.join("conv_near/.system_generated/logs")).unwrap();
+        fs::create_dir_all(agy_brain.join("conv_far/.system_generated/logs")).unwrap();
+        fs::create_dir_all(agy_brain.join("conv_sub/.system_generated/logs")).unwrap();
+        fs::write(
+            agy_brain.join("conv_near/.system_generated/logs/transcript.jsonl"),
+            format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{},\"input_tokens\":2800,\"output_tokens\":500,\"cache_read_tokens\":145200}}\n",
+                now_secs - 30
+            ),
+        )
+        .unwrap();
+        fs::write(
+            agy_brain.join("conv_sub/.system_generated/logs/transcript.jsonl"),
+            format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{},\"input_tokens\":1000,\"output_tokens\":100,\"cache_read_tokens\":999999}}\n",
+                now_secs - 20
+            ),
+        )
+        .unwrap();
+        fs::write(
+            agy_brain.join("conv_far/.system_generated/logs/transcript.jsonl"),
+            format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{},\"input_tokens\":500,\"output_tokens\":50,\"cache_read_tokens\":500}}\n",
+                now_secs - 7200
+            ),
+        )
+        .unwrap();
+        let agy_db = agy_root.join("conversation_summaries.db");
+        let py_agy = r#"
+import datetime, json, sqlite3, sys
+db_path, proj_a, near_ts, far_ts = sys.argv[1:5]
+conn = sqlite3.connect(db_path)
+conn.execute(
+    "CREATE TABLE conversation_summaries ("
+    "conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, "
+    "parent_conversation_id TEXT, not_fully_idle INTEGER, last_modified_time TEXT)"
+)
+uri_a = json.dumps(["file://" + proj_a])
+fmt = lambda sec: datetime.datetime.fromtimestamp(int(sec), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+rows = [
+    ("conv_far", "Old Tab", uri_a, "", 1, fmt(far_ts)),
+    ("conv_near", "Current Tab", uri_a, "", 0, fmt(near_ts)),
+    ("conv_sub", "", uri_a, "conv_near", 0, fmt(near_ts)),
+]
+conn.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?)", rows)
+conn.commit()
+"#;
+        let near_s = (now_secs - 30).to_string();
+        let far_s = (now_secs - 7200).to_string();
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_agy),
+                agy_db.as_os_str(),
+                proj_a.as_os_str(),
+                OsStr::new(&near_s),
+                OsStr::new(&far_s),
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+
+        let resolved = resolve_antigravity_session_with_root(
+            &agy_root,
+            &AgySessionHint {
+                conversation_id: None,
+                cwd: Some(proj_a.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: Some(now_secs - 25),
+            },
+        );
+        assert_eq!(resolved.root_id.as_deref(), Some("conv_near"));
+        let mut agy_cache = AgyFileCache::default();
+        let (_metrics, agy_ctx) = collect_antigravity_metrics_and_context_from_brain_dir_cached(
+            &agy_brain,
+            now_secs,
+            0,
+            resolved.root_id.as_deref(),
+            &resolved.all_ids,
+            &mut agy_cache,
+        );
+        assert_eq!(
+            agy_ctx,
+            Some(ContextUsage {
+                tokens: 148_000,
+                window: None
+            })
+        );
+
+        // 2. Codex: matches cwd strictly & uses last_token_usage.input_tokens (without adding cached_input_tokens)
+        let codex_dir = tmp_dir.join("codex_sessions");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let mut cf_a = File::create(codex_dir.join("sess_a.jsonl")).unwrap();
+        writeln!(
+            cf_a,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{:?},\"context_window\":400000}}}}",
+            proj_a.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            cf_a,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":475000,\"last_token_usage\":{{\"input_tokens\":22431,\"cached_input_tokens\":13696,\"output_tokens\":13}}}}}}}}",
+            now_secs - 20
+        )
+        .unwrap();
+        let mut cf_b = File::create(codex_dir.join("sess_b.jsonl")).unwrap();
+        writeln!(
+            cf_b,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{:?}}}}}",
+            proj_b.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            cf_b,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":200000,\"last_token_usage\":{{\"input_tokens\":99000}}}}}}}}",
+            now_secs - 5
+        )
+        .unwrap();
+        assert_eq!(
+            collect_codex_context_from_sessions_dir(
+                &codex_dir,
+                &proj_a.to_string_lossy(),
+                Some(now_secs - 20),
+                now_secs,
+            ),
+            Some(ContextUsage {
+                tokens: 22_431,
+                window: Some(475_000),
+            })
+        );
+        assert_eq!(
+            collect_codex_context_from_sessions_dir(
+                &codex_dir,
+                tmp_dir.join("unmatched").to_string_lossy().as_ref(),
+                None,
+                now_secs,
+            ),
+            None
+        );
+
+        // 3. Claude Code: matches cwd strictly & sums input + cache_creation + cache_read tokens
+        let claude_dir = tmp_dir.join("claude_projects");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("claude_a.jsonl"),
+            format!(
+                "{{\"cwd\":{:?},\"timestamp\":{},\"message\":{{\"usage\":{{\"input_tokens\":1200,\"cache_creation_input_tokens\":800,\"cache_read_input_tokens\":152000,\"output_tokens\":400}}}}}}\n",
+                proj_a.to_string_lossy(),
+                now_secs - 10
+            ),
+        )
+        .unwrap();
+        fs::write(
+            claude_dir.join("claude_b.jsonl"),
+            format!(
+                "{{\"cwd\":{:?},\"timestamp\":{},\"message\":{{\"usage\":{{\"input_tokens\":500000,\"output_tokens\":50}}}}}}\n",
+                proj_b.to_string_lossy(),
+                now_secs - 2
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            collect_claude_context_from_dir(
+                &claude_dir,
+                &proj_a.to_string_lossy(),
+                Some(now_secs - 10),
+                now_secs,
+            ),
+            Some(ContextUsage {
+                tokens: 154_000,
+                window: None,
+            })
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

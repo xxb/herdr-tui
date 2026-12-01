@@ -1036,7 +1036,7 @@ pub fn render_ui_full_with_eink_color_fence_and_row_offset(
         initial_in_code_fence,
         row_start,
         None,
-        None,
+        &[],
     )
 }
 
@@ -1065,7 +1065,7 @@ pub fn render_ui_with_timestamps(
     initial_in_code_fence: bool,
     row_start: u16,
     timestamp_overlays: Option<&[Option<crate::timestamps::VtTimestampOverlay>]>,
-    last_reply_time: Option<(&str, &str)>,
+    last_reply_candidates: &[String],
 ) -> UiGeometry {
     let effective_eink_color = eink_mode && eink_color;
     let area = f.area();
@@ -1200,9 +1200,9 @@ pub fn render_ui_with_timestamps(
                 focused_quota
             },
             if tab_overview_open {
-                None
+                &[]
             } else {
-                last_reply_time
+                last_reply_candidates
             },
             if tab_overview_open {
                 0
@@ -2164,7 +2164,7 @@ fn render_bottom_status_bar(
     f: &mut Frame,
     rect: Rect,
     focused_quota: Option<&AgentQuota>,
-    last_reply_time: Option<(&str, &str)>,
+    last_reply_candidates: &[String],
     scrollback_offset: usize,
     copied_flash: bool,
     eink_mode: bool,
@@ -2183,7 +2183,7 @@ fn render_bottom_status_bar(
 
     if !eink_mode
         && focused_quota.is_none()
-        && last_reply_time.is_none()
+        && last_reply_candidates.is_empty()
         && !copied_flash
         && scrollback_offset == 0
     {
@@ -2310,7 +2310,7 @@ fn render_bottom_status_bar(
             } else {
                 (0, false, " · ")
             };
-            let (bar_w, show_detail, sep) = tiers
+            let (bar_w, show_detail, mut sep) = tiers
                 .iter()
                 .copied()
                 .find(|(bw, sd, sp)| {
@@ -2323,6 +2323,29 @@ fn render_bottom_status_bar(
                     metrics_total + sep_total <= avail_w
                 })
                 .unwrap_or(fallback);
+
+            // Only tighten wide separator padding (`"  ·  "` -> `" · "`) when doing so unlocks
+            // or upgrades the right-aligned reply/context indicator without shrinking bars,
+            // dropping details, or shortening the agent badge.
+            if !last_reply_candidates.is_empty() && sep == "  ·  " {
+                let metrics_total: usize = quota
+                    .metrics
+                    .iter()
+                    .map(|m| metric_display_width(m, bar_w, show_detail, eink_mode, eink_color))
+                    .sum();
+                let fit_idx_for = |sp: &str| -> Option<usize> {
+                    let used = metrics_total + sp.width() * quota.metrics.len().saturating_sub(1);
+                    let slack = avail_w.saturating_sub(used);
+                    last_reply_candidates
+                        .iter()
+                        .position(|s| !s.is_empty() && slack >= 2 + s.width() + 2)
+                };
+                let cur_fit = fit_idx_for(sep);
+                let tight_fit = fit_idx_for(" · ");
+                if tight_fit.is_some() && (cur_fit.is_none() || tight_fit < cur_fit) {
+                    sep = " · ";
+                }
+            }
 
             let (lbl_style, track_style, detail_style, sep_style) = if eink_mode {
                 (
@@ -2466,13 +2489,13 @@ fn render_bottom_status_bar(
         }
     }
 
-    // Opportunistically render the latest reply completion time only into genuine leftover
-    // empty space so quota/usage metrics are never crowded, truncated, or downgraded.
-    if let Some((full_ts, short_ts)) = last_reply_time {
+    // Opportunistically render the latest reply completion time / context only into genuine
+    // leftover empty space so quota/usage metrics are never crowded, truncated, or downgraded.
+    if !last_reply_candidates.is_empty() {
         let min_gap = if focused_quota.is_some() { 2u16 } else { 0u16 };
         let slack = avail_end.saturating_sub(x);
-        let chosen = [full_ts, short_ts]
-            .into_iter()
+        let chosen = last_reply_candidates
+            .iter()
             .filter(|s| !s.is_empty())
             .map(|s| format!(" {s} "))
             .find(|lbl| slack >= min_gap.saturating_add(lbl.width() as u16));
@@ -2480,12 +2503,15 @@ fn render_bottom_status_bar(
             let tw = lbl.width() as u16;
             let tx = avail_end.saturating_sub(tw);
             let ts_style = if eink_mode {
-                Style::default().bg(bar_bg).fg(EINK_INK_MUTED)
+                Style::default()
+                    .bg(bar_bg)
+                    .fg(EINK_INK_MUTED)
+                    .add_modifier(Modifier::ITALIC)
             } else {
                 Style::default()
                     .bg(Color::Reset)
                     .fg(Color::Reset)
-                    .add_modifier(Modifier::DIM)
+                    .add_modifier(Modifier::DIM | Modifier::ITALIC)
             };
             buf.set_string(tx, rect.y, &lbl, ts_style);
         }
@@ -5270,7 +5296,7 @@ fn build_eink_screen_snapshot(
                         sym: EinkSnapSym::from_str(sym),
                         fg: EINK_INK_PROCESS,
                         bg: EINK_PAPER,
-                        mods: Modifier::empty(),
+                        mods: Modifier::ITALIC,
                     };
                 }
             }
@@ -5587,12 +5613,15 @@ fn render_vt_screen_with_rows(
                 .and_then(|o| o.as_ref())
             {
                 let ts_style = if eink_mode {
-                    Style::default().fg(EINK_INK_PROCESS).bg(EINK_PAPER)
+                    Style::default()
+                        .fg(EINK_INK_PROCESS)
+                        .bg(EINK_PAPER)
+                        .add_modifier(Modifier::ITALIC)
                 } else {
                     Style::default()
                         .fg(Color::Reset)
                         .bg(Color::Reset)
-                        .add_modifier(Modifier::DIM)
+                        .add_modifier(Modifier::DIM | Modifier::ITALIC)
                 };
                 let max_chars = usize::from(cols.saturating_sub(ov.col));
                 if max_chars > 0 {
@@ -6263,7 +6292,9 @@ fn render_reader_modal(
                                     crate::reader::ReaderRunStyle::Bold => bold_style,
                                     crate::reader::ReaderRunStyle::Muted => muted_style,
                                     crate::reader::ReaderRunStyle::Code => code_style,
-                                    crate::reader::ReaderRunStyle::Timestamp => dim_chrome_style,
+                                    crate::reader::ReaderRunStyle::Timestamp => {
+                                        dim_chrome_style.add_modifier(Modifier::ITALIC)
+                                    }
                                 };
                                 buf.set_string(cx, ry, &clip, style);
                                 cx += cw as u16;
@@ -7854,6 +7885,7 @@ mod tests {
                     detail: Some("4d12h".to_string()),
                 },
             ],
+            context: None,
         };
 
         // 1. Desktop width (`100x24`): shows full progress bars, percentages, and reset details on row 23
@@ -7986,6 +8018,7 @@ mod tests {
                 QuotaMetric::usage("7d", "224.5M", Some("13.5k步".to_string())),
                 QuotaMetric::usage("30d", "716.8M", Some("58.3k步".to_string())),
             ],
+            context: None,
         };
 
         // 1. Wide (140 cols): renders full badge, all 5 windows, tokens + step details, and zero `%` / bars
@@ -8198,6 +8231,7 @@ mod tests {
                 value_text: None,
                 detail: None,
             }],
+            context: None,
         };
 
         let backend = TestBackend::new(100, 24);
@@ -8546,6 +8580,7 @@ mod tests {
                     detail: None,
                 },
             ],
+            context: None,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
@@ -9376,6 +9411,7 @@ mod tests {
                     value_text: None,
                     detail: Some("2h10m".to_string()),
                 }],
+                context: None,
             };
             term.draw(|f| {
                 let _ = render_ui_full_with_eink_color(
@@ -10105,6 +10141,7 @@ mod tests {
                     detail: Some("4d05h".to_string()),
                 },
             ],
+            context: None,
         };
 
         let nz = |v: u16| std::num::NonZeroU16::new(v).unwrap();
@@ -10335,6 +10372,7 @@ mod tests {
                 value_text: None,
                 detail: None,
             }],
+            context: None,
         };
         terminal
             .draw(|f| {
@@ -12086,8 +12124,10 @@ mod tests {
             turn: 1,
             completed_at_secs: base_secs,
             anchor_lines: vec!["Answer text.".to_string()],
+            context_tokens: Some(154_000),
+            context_window: None,
         }];
-        let expected_ts = crate::timestamps::format_reply_timestamp(base_secs, base_secs + 60, 0);
+        let expected_ts = crate::timestamps::format_reply_meta_full(&entries[0], base_secs + 60, 0);
         let overlays = crate::timestamps::compute_vt_timestamp_overlays(
             parser.screen(),
             0,
@@ -12095,6 +12135,7 @@ mod tests {
             40,
             0,
             &entries,
+            false,
             base_secs + 60,
             0,
         )
@@ -12119,7 +12160,7 @@ mod tests {
             ""
         );
 
-        // 1. Normal mode: DIM + Color::Reset bg/fg
+        // 1. Normal mode: DIM + ITALIC + Color::Reset bg/fg
         let backend_norm = TestBackend::new(40, 10);
         let mut term_norm = Terminal::new(backend_norm).unwrap();
         term_norm
@@ -12148,21 +12189,22 @@ mod tests {
                     false,
                     0,
                     Some(&overlays),
-                    None,
+                    &[],
                 );
             })
             .unwrap();
         let buf_norm = term_norm.backend().buffer();
         // Viewport y=1+2 = 3, col 2
-        let rendered_norm: String = (2..2 + expected_ts.len() as u16)
+        let rendered_norm: String = (2..2 + expected_ts.chars().count() as u16)
             .map(|x| buf_norm[(x, 3)].symbol().to_string())
             .collect();
         assert_eq!(rendered_norm, expected_ts);
         assert!(buf_norm[(2, 3)].modifier.contains(Modifier::DIM));
+        assert!(buf_norm[(2, 3)].modifier.contains(Modifier::ITALIC));
         assert_eq!(buf_norm[(2, 3)].fg, Color::Reset);
         assert_eq!(buf_norm[(2, 3)].bg, Color::Reset);
 
-        // 2. E-Ink mode: EINK_INK_PROCESS + EINK_PAPER, zero DIM, snapshot reflects overlay
+        // 2. E-Ink mode: EINK_INK_PROCESS + EINK_PAPER + ITALIC, zero DIM, snapshot reflects overlay
         let snap_without = capture_eink_screen_snapshot_with_timestamps(
             parser.screen(),
             Rect::new(0, 1, 40, 8),
@@ -12212,7 +12254,7 @@ mod tests {
                     false,
                     0,
                     Some(&overlays),
-                    None,
+                    &[],
                 ));
             })
             .unwrap();
@@ -12220,11 +12262,12 @@ mod tests {
         let buf_eink = term_eink.backend().buffer();
         assert_eq!(buf_eink[(2, 3)].fg, EINK_INK_PROCESS);
         assert_eq!(buf_eink[(2, 3)].bg, EINK_PAPER);
+        assert!(buf_eink[(2, 3)].modifier.contains(Modifier::ITALIC));
         assert!(!buf_eink[(2, 3)].modifier.contains(Modifier::DIM));
     }
 
     #[test]
-    fn reader_modal_renders_timestamp_runs_upright_and_dim() {
+    fn reader_modal_renders_timestamp_runs_italic_and_dim() {
         let doc = crate::reader::ReaderDoc {
             title: "codex".to_string(),
             is_agent: true,
@@ -12240,7 +12283,7 @@ mod tests {
                     crate::reader::ReaderRunStyle::Body,
                 )]),
                 crate::reader::ReaderLineKind::Text(vec![(
-                    "09:28".to_string(),
+                    "09:28 · ctx 154k".to_string(),
                     crate::reader::ReaderRunStyle::Timestamp,
                 )]),
             ],
@@ -12269,11 +12312,11 @@ mod tests {
             let row = (0..10u16)
                 .find(|&y| {
                     let s: String = (0..40u16).map(|x| buf[(x, y)].symbol()).collect();
-                    s.contains("09:28")
+                    s.contains("09:28 · ctx 154k")
                 })
                 .expect("timestamp line rendered in reader");
             let col = (0..35u16).find(|&x| buf[(x, row)].symbol() == "0").unwrap();
-            assert!(!buf[(col, row)].modifier.contains(Modifier::ITALIC));
+            assert!(buf[(col, row)].modifier.contains(Modifier::ITALIC));
             if eink {
                 assert_eq!(buf[(col, row)].fg, EINK_INK_MUTED);
                 assert_eq!(buf[(col, row)].bg, EINK_PAPER);
@@ -12308,13 +12351,20 @@ mod tests {
                 value_text: None,
                 detail: Some("3h12m".to_string()),
             }],
+            context: None,
         };
         let row_text = |term: &Terminal<TestBackend>, y: u16, w: u16| -> String {
             let buf = term.backend().buffer();
             (0..w).map(|x| buf[(x, y)].symbol()).collect()
         };
+        let candidates = vec![
+            "11-30 09:28 · ctx 154k".to_string(),
+            "09:28 · ctx 154k".to_string(),
+            "11-30 09:28".to_string(),
+            "09:28".to_string(),
+        ];
 
-        // 1. Wide (70 cols): full cross-day timestamp fits cleanly alongside quota
+        // 1. Wide (70 cols): richest timestamp + context candidate renders italic + dim
         let mut term_wide = Terminal::new(TestBackend::new(70, 5)).unwrap();
         term_wide
             .draw(|f| {
@@ -12342,16 +12392,25 @@ mod tests {
                     false,
                     0,
                     None,
-                    Some(("11-30 09:28", "09:28")),
+                    &candidates,
                 );
             })
             .unwrap();
         let wide_row = row_text(&term_wide, 4, 70);
         assert!(wide_row.contains("Codex"));
         assert!(wide_row.contains("83%"));
-        assert!(wide_row.contains("11-30 09:28"), "wide_row={wide_row:?}");
+        assert!(
+            wide_row.contains("11-30 09:28 · ctx 154k"),
+            "wide_row={wide_row:?}"
+        );
+        let ts_col = wide_row[..wide_row.find("11-30 09:28").unwrap()]
+            .chars()
+            .count() as u16;
+        assert!(term_wide.backend().buffer()[(ts_col, 4)]
+            .modifier
+            .contains(Modifier::DIM | Modifier::ITALIC));
 
-        // 2. Medium (41 cols): quota uses 31 cols; `11-30 09:28` (13+2) won't fit, so falls back to `09:28` (7+2)
+        // 2. Medium (41 cols): quota uses 31 cols; downgrades cleanly to `09:28`
         let mut term_med = Terminal::new(TestBackend::new(41, 5)).unwrap();
         term_med
             .draw(|f| {
@@ -12379,7 +12438,7 @@ mod tests {
                     false,
                     0,
                     None,
-                    Some(("11-30 09:28", "09:28")),
+                    &candidates,
                 );
             })
             .unwrap();
@@ -12416,7 +12475,7 @@ mod tests {
                     false,
                     0,
                     None,
-                    Some(("11-30 09:28", "09:28")),
+                    &candidates,
                 );
             })
             .unwrap();
@@ -12424,7 +12483,72 @@ mod tests {
         assert!(narrow_row.contains("83%"), "narrow_row={narrow_row:?}");
         assert!(!narrow_row.contains("09:28"), "narrow_row={narrow_row:?}");
 
-        // 4. Agent tab without quota: renders timestamp on bottom bar
+        // 4. 86-col Antigravity 5-window bar: tightens `"  ·  "` -> `" · "` only so all 5 metrics,
+        //    full `"Antigravity"` badge, and right-aligned italic `13:40` fit without dropping anything.
+        let agy_quota = AgentQuota {
+            agent: AgentKind::Antigravity,
+            metrics: vec![
+                QuotaMetric::usage("会话", "10.1M", Some("559步".to_string())),
+                QuotaMetric::usage("5h", "21.1M", Some("1.5k步".to_string())),
+                QuotaMetric::usage("今日", "35.1M", Some("2.7k步".to_string())),
+                QuotaMetric::usage("7d", "224.5M", Some("13.5k步".to_string())),
+                QuotaMetric::usage("30d", "716.8M", Some("58.3k步".to_string())),
+            ],
+            context: None,
+        };
+        let agy_candidates = vec!["13:40 · ctx 154k".to_string(), "13:40".to_string()];
+        let mut term_86 = Terminal::new(TestBackend::new(86, 5)).unwrap();
+        term_86
+            .draw(|f| {
+                let _ = render_ui_with_timestamps(
+                    f,
+                    &world,
+                    None,
+                    false,
+                    24,
+                    false,
+                    false,
+                    false,
+                    false,
+                    0,
+                    None,
+                    false,
+                    &Modal::None,
+                    None,
+                    false,
+                    None,
+                    false,
+                    Some(&agy_quota),
+                    false,
+                    false,
+                    false,
+                    0,
+                    None,
+                    &agy_candidates,
+                );
+            })
+            .unwrap();
+        let row_86 = {
+            let buf = term_86.backend().buffer();
+            let mut out = String::new();
+            let mut x = 0u16;
+            while x < 86 {
+                let sym = buf[(x, 4)].symbol();
+                out.push_str(sym);
+                x = x.saturating_add(sym.width().max(1) as u16);
+            }
+            out
+        };
+        assert!(row_86.contains("Antigravity"), "row_86={row_86:?}");
+        assert!(row_86.contains("会话 10.1M"), "row_86={row_86:?}");
+        assert!(row_86.contains("5h 21.1M"), "row_86={row_86:?}");
+        assert!(row_86.contains("今日 35.1M"), "row_86={row_86:?}");
+        assert!(row_86.contains("7d 224.5M"), "row_86={row_86:?}");
+        assert!(row_86.contains("30d 716.8M"), "row_86={row_86:?}");
+        assert!(row_86.contains("13:40"), "row_86={row_86:?}");
+
+        // 5. Agent tab without quota: renders timestamp on bottom bar
+        let simple_candidates = vec!["09:28".to_string()];
         let mut term_no_quota = Terminal::new(TestBackend::new(30, 5)).unwrap();
         term_no_quota
             .draw(|f| {
@@ -12452,13 +12576,13 @@ mod tests {
                     false,
                     0,
                     None,
-                    Some(("09:28", "09:28")),
+                    &simple_candidates,
                 );
             })
             .unwrap();
         assert!(row_text(&term_no_quota, 4, 30).contains("09:28"));
 
-        // 5. Plain shell (`focused_quota = None, last_reply_time = None`): stays 100% blank/Reset
+        // 6. Plain shell (`focused_quota = None, last_reply_candidates = &[]`): stays 100% blank/Reset
         let mut term_shell = Terminal::new(TestBackend::new(30, 5)).unwrap();
         term_shell
             .draw(|f| {
@@ -12486,7 +12610,7 @@ mod tests {
                     false,
                     0,
                     None,
-                    None,
+                    &[],
                 );
             })
             .unwrap();

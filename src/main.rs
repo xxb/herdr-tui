@@ -18,8 +18,8 @@ use crate::keys::{
 };
 use crate::model::{AgentState, EventDisposition, World};
 use crate::timestamps::{
-    compute_vt_timestamp_overlays, format_reply_timestamp, format_reply_timestamp_short,
-    ReplyTimestampEntry, ReplyTimestampStore,
+    build_bottom_bar_reply_candidates, compute_vt_timestamp_overlays, ReplyTimestampEntry,
+    ReplyTimestampStore,
 };
 #[cfg(test)]
 use crate::ui::{capture_eink_screen_snapshot, capture_eink_screen_snapshot_with_color_and_fence};
@@ -4680,6 +4680,7 @@ fn promote_due_pty_dirty_with_color(
         force_clear,
         false,
         &[],
+        false,
         0,
         0,
     );
@@ -4705,6 +4706,7 @@ fn promote_due_pty_dirty_with_timestamps(
     force_clear: bool,
     is_active_agent: bool,
     active_ts_entries: &[ReplyTimestampEntry],
+    allow_tail_fallback: bool,
     now_secs: u64,
     utc_offset_secs: i64,
 ) {
@@ -4738,6 +4740,7 @@ fn promote_due_pty_dirty_with_timestamps(
                         cols,
                         *scrollback_offset,
                         active_ts_entries,
+                        allow_tail_fallback && *scrollback_offset == 0,
                         now_secs,
                         utc_offset_secs,
                     )
@@ -5079,7 +5082,7 @@ fn run_app_loop(
 
         let now_secs_pre = crate::usage::now_unix_secs();
         let utc_offset_pre = crate::usage::local_utc_offset_secs();
-        if reply_timestamps.observe_world(
+        let obs_pre = reply_timestamps.observe_world(
             world,
             |addr, cb| {
                 if let Some(att) = attached_map.get_mut(addr) {
@@ -5090,14 +5093,28 @@ fn run_app_loop(
             core.last_pty_input().map(|i| i.seq),
             Instant::now(),
             now_secs_pre,
-        ) {
+        );
+        if obs_pre.changed {
             dirty = true;
+        }
+        for addr in obs_pre.completed_addrs {
+            usage_tracker.invalidate_terminal(&addr);
         }
         let pre_is_agent = is_active_tab_agent(world);
         let pre_ts_entries = active_addr
             .as_deref()
             .map(|a| reply_timestamps.entries_for(a))
             .unwrap_or(&[]);
+        let pre_allow_tail_fallback = pre_is_agent
+            && active_addr
+                .as_deref()
+                .and_then(|a| {
+                    world.terminals.get(a).map(|i| {
+                        !matches!(i.agent_state(), AgentState::Working | AgentState::Blocked)
+                            && reply_timestamps.latest_for_current_turn(a, i).is_some()
+                    })
+                })
+                .unwrap_or(false);
 
         promote_due_pty_dirty_with_timestamps(
             eink_mode,
@@ -5118,6 +5135,7 @@ fn run_app_loop(
             force_clear,
             pre_is_agent,
             pre_ts_entries,
+            pre_allow_tail_fallback,
             now_secs_pre,
             utc_offset_pre,
         );
@@ -6708,17 +6726,9 @@ fn run_app_loop(
                 .apply_scrollback_and_viewport_row_start(term_rect.height, &mut scrollback_offset);
         }
 
-        let focused_quota = usage_tracker.focused_quota(world);
-        has_focused_agent = focused_quota.is_some();
-        let cur_usage_rev = usage_tracker.revision();
-        if cur_usage_rev != last_usage_rev {
-            last_usage_rev = cur_usage_rev;
-            dirty = true;
-        }
-
         let now_secs_pre = crate::usage::now_unix_secs();
         let utc_offset_pre = crate::usage::local_utc_offset_secs();
-        if reply_timestamps.observe_world(
+        let obs_post = reply_timestamps.observe_world(
             world,
             |addr, cb| {
                 if let Some(att) = attached_map.get_mut(addr) {
@@ -6729,14 +6739,54 @@ fn run_app_loop(
             core.last_pty_input().map(|i| i.seq),
             Instant::now(),
             now_secs_pre,
-        ) {
+        );
+        if obs_post.changed {
             dirty = true;
         }
+        for addr in obs_post.completed_addrs {
+            usage_tracker.invalidate_terminal(&addr);
+        }
+
+        let focused_quota = usage_tracker.focused_quota(world);
+        has_focused_agent = focused_quota.is_some();
+        let cur_usage_rev = usage_tracker.revision();
+        if cur_usage_rev != last_usage_rev {
+            last_usage_rev = cur_usage_rev;
+            dirty = true;
+        }
+
         let pre_is_agent = is_active_tab_agent(world);
+        if pre_is_agent {
+            if let (Some(addr), Some(ctx)) = (
+                active_addr.as_deref(),
+                focused_quota.as_ref().and_then(|q| q.context),
+            ) {
+                if let Some(info) = world.terminals.get(addr) {
+                    if reply_timestamps.update_latest_context_for_current_turn(
+                        addr,
+                        info,
+                        ctx,
+                        now_secs_pre,
+                    ) {
+                        dirty = true;
+                    }
+                }
+            }
+        }
         let pre_ts_entries = active_addr
             .as_deref()
             .map(|a| reply_timestamps.entries_for(a))
             .unwrap_or(&[]);
+        let allow_vt_tail_fallback = pre_is_agent
+            && active_addr
+                .as_deref()
+                .and_then(|a| {
+                    world.terminals.get(a).map(|i| {
+                        !matches!(i.agent_state(), AgentState::Working | AgentState::Blocked)
+                            && reply_timestamps.latest_for_current_turn(a, i).is_some()
+                    })
+                })
+                .unwrap_or(false);
 
         promote_due_pty_dirty_with_timestamps(
             eink_mode,
@@ -6757,6 +6807,7 @@ fn run_app_loop(
             force_clear,
             pre_is_agent,
             pre_ts_entries,
+            allow_vt_tail_fallback,
             now_secs_pre,
             utc_offset_pre,
         );
@@ -6827,6 +6878,7 @@ fn run_app_loop(
                         cols,
                         scrollback_offset,
                         pre_ts_entries,
+                        allow_vt_tail_fallback && scrollback_offset == 0,
                         now_secs_pre,
                         utc_offset_pre,
                     )
@@ -6834,27 +6886,22 @@ fn run_app_loop(
             } else {
                 None
             };
-            let last_reply_pair = if pre_is_agent {
-                active_addr
-                    .as_deref()
-                    .and_then(|a| {
-                        world
-                            .terminals
-                            .get(a)
-                            .and_then(|info| reply_timestamps.latest_for_current_turn(a, info))
-                    })
-                    .map(|entry| {
-                        (
-                            format_reply_timestamp(
-                                entry.completed_at_secs,
-                                now_secs_pre,
-                                utc_offset_pre,
-                            ),
-                            format_reply_timestamp_short(entry.completed_at_secs, utc_offset_pre),
-                        )
-                    })
+            let last_reply_candidates = if pre_is_agent {
+                let current_entry = active_addr.as_deref().and_then(|a| {
+                    world
+                        .terminals
+                        .get(a)
+                        .and_then(|info| reply_timestamps.latest_for_current_turn(a, info))
+                });
+                let live_context = focused_quota.as_ref().and_then(|q| q.context);
+                build_bottom_bar_reply_candidates(
+                    current_entry,
+                    live_context,
+                    now_secs_pre,
+                    utc_offset_pre,
+                )
             } else {
-                None
+                Vec::new()
             };
             queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
             if force_clear {
@@ -6888,9 +6935,7 @@ fn run_app_loop(
                     initial_in_code_fence,
                     effective_row_start,
                     timestamp_overlays.as_deref(),
-                    last_reply_pair
-                        .as_ref()
-                        .map(|(full, short)| (full.as_str(), short.as_str())),
+                    &last_reply_candidates,
                 );
                 last_hits = geom.hits;
                 last_mod_rect = geom.mod_rect;
@@ -13741,14 +13786,21 @@ mod tests {
         world.terminals.get_mut("t1").unwrap().status_word = Some("idle".to_string());
         world.terminals.get_mut("t1").unwrap().turn = 1;
 
-        assert!(store.observe_world(
-            &world,
-            |_addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| cb(parser.screen_mut(), 1),
-            Some("t1"),
-            None,
-            std::time::Instant::now(),
-            now,
-        ));
+        assert!(
+            store
+                .observe_world(
+                    &world,
+                    |_addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| cb(
+                        parser.screen_mut(),
+                        1
+                    ),
+                    Some("t1"),
+                    None,
+                    std::time::Instant::now(),
+                    now,
+                )
+                .changed
+        );
         assert_eq!(store.entries_for("t1")[0].turn, 1);
 
         let count_timestamp_lines = |doc: &crate::reader::ReaderDoc| -> usize {
