@@ -480,10 +480,24 @@ pub(crate) fn is_trailing_chrome_text(trimmed: &str) -> bool {
     if matches!(trimmed, "❯" | "›" | ">") {
         return true;
     }
-    if trimmed.chars().count() > 120 {
+    let mut collapsed = String::with_capacity(trimmed.len().min(128));
+    let mut prev_ws = false;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_ws = false;
+        }
+    }
+    let collapsed_chars = collapsed.chars().count();
+    if collapsed_chars > 120 {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = collapsed.to_ascii_lowercase();
     if [
         "type a message",
         "send a message",
@@ -498,7 +512,7 @@ pub(crate) fn is_trailing_chrome_text(trimmed: &str) -> bool {
     .iter()
     .any(|p| lower.contains(p))
         || lower.starts_with("auto ·")
-        || (trimmed.contains(" · ")
+        || (collapsed.contains(" · ")
             && [
                 "auto",
                 "esc to",
@@ -512,7 +526,7 @@ pub(crate) fn is_trailing_chrome_text(trimmed: &str) -> bool {
             .iter()
             .any(|k| lower.contains(k)))
         || (!trimmed.starts_with(['-', '*', '>', '•', '●', '○', '▸', '◈', '⎿', '↳', '└'])
-            && trimmed.chars().count() <= 80
+            && collapsed_chars <= 80
             && ["accept edits", "bypass permissions", "plan mode"]
                 .iter()
                 .any(|k| lower.contains(k)))
@@ -953,8 +967,8 @@ fn inject_reader_turn_timestamps(
         .filter_map(|(eff, opt_entry)| {
             let entry_idx = (*opt_entry)?;
             let last_line_idx = eff.last()?.0;
-            let label = crate::timestamps::format_reply_timestamp(
-                timestamps[entry_idx].completed_at_secs,
+            let label = crate::timestamps::format_reply_meta_full(
+                &timestamps[entry_idx],
                 now_secs,
                 utc_offset_secs,
             );
@@ -1700,15 +1714,27 @@ mod tests {
                 turn: 1,
                 completed_at_secs: base_secs,
                 anchor_lines: vec!["Answer one.".to_string()],
+                context_tokens: Some(154_000),
+                context_window: None,
             },
             crate::timestamps::ReplyTimestampEntry {
                 turn: 2,
                 completed_at_secs: base_secs + 120,
                 anchor_lines: vec!["non-matching-tail-forcing-fallback".to_string()],
+                context_tokens: Some(22_000),
+                context_window: Some(475_000),
             },
         ];
-        let t1_str = crate::timestamps::format_reply_timestamp(base_secs, base_secs + 180, 0);
-        let t2_str = crate::timestamps::format_reply_timestamp(base_secs + 120, base_secs + 180, 0);
+        let t1_str = crate::timestamps::format_reply_meta_full(&entries[0], base_secs + 180, 0);
+        let t2_str = crate::timestamps::format_reply_meta_full(&entries[1], base_secs + 180, 0);
+        assert!(t1_str.ends_with("ctx 154k"), "t1_str={t1_str:?}");
+        assert!(t2_str.ends_with("ctx 22k/475k (5%)"), "t2_str={t2_str:?}");
+
+        let wide_footer = format!(
+            "? for shortcuts{}auto · Orchestrator · Model",
+            " ".repeat(140)
+        );
+        assert!(is_trailing_chrome_text(&wide_footer));
 
         for clean in [true, false] {
             let doc = build_reader_doc_from_text_with_timestamps(
@@ -1756,6 +1782,7 @@ mod tests {
             turn: 2,
             completed_at_secs: base_secs + 120,
             anchor_lines: vec!["unmatched".to_string()],
+            ..Default::default()
         }];
         let doc_unanswered = build_reader_doc_from_text_with_timestamps(
             unanswered,

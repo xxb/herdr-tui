@@ -4,7 +4,7 @@
 //! system keyrings, binaries, or external network endpoints are accessed.
 
 use crate::keys::QuotaFileConfig;
-use crate::model::{TerminalInfo, World};
+use crate::model::{AgentState, TerminalInfo, World};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -70,33 +70,62 @@ impl QuotaMetric {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextUsage {
+    pub tokens: u64,
+    pub window: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentQuota {
     pub agent: AgentKind,
     pub metrics: Vec<QuotaMetric>,
+    pub context: Option<ContextUsage>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct AgySessionHint {
     pub conversation_id: Option<String>,
+    pub pinned_session_id: Option<String>,
     pub cwd: Option<String>,
     pub title: Option<String>,
+    pub status_secs: Option<u64>,
+    pub working_since_secs: Option<u64>,
+    pub is_working: bool,
 }
 
 type CacheKey = (AgentKind, Option<String>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PinnedSession {
+    session_id: String,
+    cwd: Option<PathBuf>,
+    fg_argv: Vec<String>,
+    last_turn: u64,
+}
 
 #[derive(Clone, Debug)]
 struct QuotaRequest {
     cache_key: CacheKey,
     kind: AgentKind,
     agy_hint: Option<AgySessionHint>,
+    generation: u64,
+    cwd_path: Option<PathBuf>,
+    fg_argv: Vec<String>,
+    turn: u64,
+    was_settled: bool,
+    had_explicit_id: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum QuotaFetchOutcome {
     /// Definitive quota snapshot (possibly empty when credentials/files are absent or a session
     /// such as Freebuff has expired and must clear any previously cached metrics).
-    Authoritative(Vec<QuotaMetric>),
+    Authoritative {
+        metrics: Vec<QuotaMetric>,
+        context: Option<ContextUsage>,
+        resolved_session_id: Option<String>,
+    },
     /// Local SQLite helper timed out or transiently failed; retain last-known-good cached metrics
     /// if present and retry shortly.
     TransientError,
@@ -112,6 +141,55 @@ struct CacheEntry {
 struct TrackerState {
     cache: HashMap<CacheKey, CacheEntry>,
     in_flight: HashSet<CacheKey>,
+    generations: HashMap<CacheKey, u64>,
+    pinned_sessions: HashMap<CacheKey, PinnedSession>,
+}
+
+fn effective_terminal_cwd(info: &TerminalInfo) -> Option<&str> {
+    info.fg_cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let c = info.cwd.trim();
+            (!c.is_empty()).then_some(c)
+        })
+}
+
+fn sync_terminal_pin_locked(guard: &mut TrackerState, addr: &str, info: Option<&TerminalInfo>) {
+    let cur_kind = info.and_then(detect_agent_from_terminal);
+    let is_exited = info.is_some_and(|i| {
+        i.state.eq_ignore_ascii_case("exited") || i.state.eq_ignore_ascii_case("dead")
+    });
+    let cur_cwd = info
+        .and_then(effective_terminal_cwd)
+        .map(canonicalize_or_normalize_path);
+
+    let stale_keys: Vec<CacheKey> = guard
+        .pinned_sessions
+        .iter()
+        .filter_map(|(key, pinned)| {
+            if key.1.as_deref() != Some(addr) {
+                return None;
+            }
+            let invalid = info.is_none()
+                || is_exited
+                || cur_kind != Some(key.0)
+                || pinned.cwd != cur_cwd
+                || info.is_some_and(|i| i.turn < pinned.last_turn || i.fg_argv != pinned.fg_argv);
+            invalid.then(|| key.clone())
+        })
+        .collect();
+
+    for key in stale_keys {
+        guard.pinned_sessions.remove(&key);
+        let next_gen = guard.generations.get(&key).copied().unwrap_or(0) + 1;
+        guard.generations.insert(key.clone(), next_gen);
+        if let Some(entry) = guard.cache.get_mut(&key) {
+            entry.ttl = Duration::ZERO;
+            entry.quota.context = None;
+        }
+    }
 }
 
 pub struct UsageTracker {
@@ -183,19 +261,53 @@ impl UsageTracker {
                     let mut guard = state_bg.lock().unwrap();
                     guard.in_flight.remove(&req.cache_key);
                     let now = Instant::now();
+                    let cur_gen = guard.generations.get(&req.cache_key).copied().unwrap_or(0);
+                    let invalidated_midflight = cur_gen != req.generation;
                     let next_entry = match outcome {
-                        QuotaFetchOutcome::Authoritative(metrics) => {
-                            let ttl = if metrics.is_empty() {
+                        QuotaFetchOutcome::Authoritative {
+                            metrics,
+                            context,
+                            resolved_session_id,
+                        } => {
+                            let ttl = if invalidated_midflight {
+                                Duration::ZERO
+                            } else if metrics.is_empty() && context.is_none() {
                                 EMPTY_RETRY_TTL
                             } else {
                                 normal_ttl
                             };
+                            if !invalidated_midflight && !req.had_explicit_id {
+                                if let Some(sid) = resolved_session_id {
+                                    let should_pin = req.was_settled
+                                        || guard.pinned_sessions.get(&req.cache_key).is_none_or(
+                                            |prev| {
+                                                prev.cwd == req.cwd_path
+                                                    && prev.fg_argv == req.fg_argv
+                                                    && req.turn >= prev.last_turn
+                                            },
+                                        );
+                                    if should_pin {
+                                        guard.pinned_sessions.insert(
+                                            req.cache_key.clone(),
+                                            PinnedSession {
+                                                session_id: sid,
+                                                cwd: req.cwd_path.clone(),
+                                                fg_argv: req.fg_argv.clone(),
+                                                last_turn: req.turn,
+                                            },
+                                        );
+                                    }
+                                } else if req.was_settled {
+                                    guard.pinned_sessions.remove(&req.cache_key);
+                                }
+                            }
                             CacheEntry {
                                 fetched_at: now,
                                 ttl,
                                 quota: AgentQuota {
                                     agent: req.kind,
                                     metrics,
+                                    context: if invalidated_midflight { None } else { context },
                                 },
                             }
                         }
@@ -207,25 +319,47 @@ impl UsageTracker {
                             {
                                 CacheEntry {
                                     fetched_at: now,
-                                    ttl: EMPTY_RETRY_TTL,
-                                    quota: prev.quota.clone(),
+                                    ttl: if invalidated_midflight {
+                                        Duration::ZERO
+                                    } else {
+                                        EMPTY_RETRY_TTL
+                                    },
+                                    quota: AgentQuota {
+                                        agent: prev.quota.agent,
+                                        metrics: prev.quota.metrics.clone(),
+                                        context: if invalidated_midflight {
+                                            None
+                                        } else {
+                                            prev.quota.context
+                                        },
+                                    },
                                 }
                             } else {
                                 CacheEntry {
                                     fetched_at: now,
-                                    ttl: EMPTY_RETRY_TTL,
+                                    ttl: if invalidated_midflight {
+                                        Duration::ZERO
+                                    } else {
+                                        EMPTY_RETRY_TTL
+                                    },
                                     quota: AgentQuota {
                                         agent: req.kind,
                                         metrics: Vec::new(),
+                                        context: None,
                                     },
                                 }
                             }
                         }
                     };
                     if guard.cache.len() > 64 {
-                        guard.cache.retain(|_, entry| {
+                        let st = &mut *guard;
+                        st.cache.retain(|_, entry| {
                             entry.fetched_at.elapsed() < Duration::from_secs(600)
                         });
+                        st.generations
+                            .retain(|k, _| st.cache.contains_key(k) || st.in_flight.contains(k));
+                        st.pinned_sessions
+                            .retain(|k, _| st.cache.contains_key(k) || st.in_flight.contains(k));
                     }
                     guard.cache.insert(req.cache_key, next_entry);
                 }
@@ -245,22 +379,77 @@ impl UsageTracker {
         self.revision.load(Ordering::Acquire)
     }
 
+    /// Expires cached usage/quota for `addr` immediately so the next turn refresh runs promptly
+    /// without flickering away existing metrics, while clearing any stale `context` snapshot.
+    pub fn invalidate_terminal(&self, addr: &str) {
+        let mut guard = self.state.lock().unwrap();
+        let keys: HashSet<CacheKey> = guard
+            .cache
+            .keys()
+            .chain(guard.in_flight.iter())
+            .filter(|k| k.1.as_deref() == Some(addr))
+            .cloned()
+            .collect();
+        for key in keys {
+            let next_gen = guard.generations.get(&key).copied().unwrap_or(0) + 1;
+            guard.generations.insert(key.clone(), next_gen);
+            if let Some(entry) = guard.cache.get_mut(&key) {
+                entry.ttl = Duration::ZERO;
+                entry.quota.context = None;
+            }
+        }
+    }
+
+    /// Drops pinned session associations when terminals exit, change agent identity/command,
+    /// change working directory, or reset turn counters, including for unfocused terminals.
+    pub fn observe_world(&self, world: &World) {
+        let mut guard = self.state.lock().unwrap();
+        if guard.pinned_sessions.is_empty() {
+            return;
+        }
+        let addrs: Vec<String> = guard
+            .pinned_sessions
+            .keys()
+            .filter_map(|k| k.1.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for addr in addrs {
+            sync_terminal_pin_locked(&mut guard, &addr, world.terminals.get(&addr));
+        }
+    }
+
     pub fn focused_quota(&self, world: &World) -> Option<AgentQuota> {
         let addr = world.active_terminal_address_ref()?;
-        let info = world.terminals.get(addr)?;
-        let kind = detect_agent_from_terminal(info)?;
-        let (cache_key, agy_hint) = if kind == AgentKind::Antigravity {
-            (
-                (kind, Some(info.address.clone())),
-                Some(extract_agy_session_hint(info)),
-            )
-        } else {
-            ((kind, None), None)
+        let Some(info) = world.terminals.get(addr) else {
+            let mut guard = self.state.lock().unwrap();
+            sync_terminal_pin_locked(&mut guard, addr, None);
+            return None;
         };
+        let Some(kind) = detect_agent_from_terminal(info) else {
+            let mut guard = self.state.lock().unwrap();
+            sync_terminal_pin_locked(&mut guard, addr, Some(info));
+            return None;
+        };
+        let cache_key = (kind, Some(info.address.clone()));
+        let mut agy_hint = extract_session_hint(kind, info);
+        let cwd_path = agy_hint.cwd.as_deref().map(canonicalize_or_normalize_path);
+        let had_explicit_id = agy_hint.conversation_id.is_some();
+        let was_settled = agy_hint.status_secs.is_some();
 
         let mut enqueue = false;
+        let mut generation = 0u64;
         let cached = {
             let mut guard = self.state.lock().unwrap();
+            sync_terminal_pin_locked(&mut guard, addr, Some(info));
+            if agy_hint.conversation_id.is_none()
+                && agy_hint.is_working
+                && agy_hint.status_secs.is_none()
+            {
+                if let Some(pinned) = guard.pinned_sessions.get(&cache_key) {
+                    agy_hint.pinned_session_id = Some(pinned.session_id.clone());
+                }
+            }
             let (entry_opt, expired) = match guard.cache.get(&cache_key) {
                 Some(entry) => (
                     Some(entry.quota.clone()),
@@ -270,6 +459,7 @@ impl UsageTracker {
             };
             if expired && !guard.in_flight.contains(&cache_key) {
                 guard.in_flight.insert(cache_key.clone());
+                generation = guard.generations.get(&cache_key).copied().unwrap_or(0);
                 enqueue = true;
             }
             entry_opt
@@ -279,7 +469,13 @@ impl UsageTracker {
             let req = QuotaRequest {
                 cache_key: cache_key.clone(),
                 kind,
-                agy_hint,
+                agy_hint: Some(agy_hint),
+                generation,
+                cwd_path,
+                fg_argv: info.fg_argv.clone(),
+                turn: info.turn,
+                was_settled,
+                had_explicit_id,
             };
             if self.req_tx.try_send(req).is_err() {
                 let mut guard = self.state.lock().unwrap();
@@ -290,23 +486,45 @@ impl UsageTracker {
         Some(cached.unwrap_or_else(|| AgentQuota {
             agent: kind,
             metrics: Vec::new(),
+            context: None,
         }))
     }
 }
 
-pub fn extract_conversation_id_from_argv(argv: &[String]) -> Option<String> {
+fn extract_flag_value_from_argv(argv: &[String], flags: &[&str]) -> Option<String> {
     let mut iter = argv.iter();
     while let Some(arg) = iter.next() {
         let trimmed = arg.trim();
-        if let Some(val) = trimmed.strip_prefix("--conversation=") {
-            let id = val.trim();
-            if !id.is_empty() {
+        for flag in flags {
+            if let Some(id) = trimmed
+                .strip_prefix(flag)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && !id.starts_with('-'))
+            {
                 return Some(id.to_string());
             }
-        } else if trimmed == "--conversation" {
-            if let Some(next) = iter.next() {
+        }
+        if flags.contains(&trimmed) {
+            if let Some(id) = iter
+                .next()
+                .map(|s| s.trim())
+                .filter(|id| !id.is_empty() && !id.starts_with('-'))
+            {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_codex_resume_subcommand_id(argv: &[String]) -> Option<String> {
+    let mut iter = argv.iter().enumerate();
+    while let Some((idx, arg)) = iter.next() {
+        if idx > 0 && arg.trim() == "resume" {
+            if let Some((_, next)) = iter.next() {
                 let id = next.trim();
-                if !id.is_empty() {
+                if !id.is_empty() && !id.starts_with('-') {
                     return Some(id.to_string());
                 }
             }
@@ -315,27 +533,55 @@ pub fn extract_conversation_id_from_argv(argv: &[String]) -> Option<String> {
     None
 }
 
-fn extract_agy_session_hint(info: &TerminalInfo) -> AgySessionHint {
-    let conversation_id = extract_conversation_id_from_argv(&info.fg_argv);
-    let cwd = info
-        .fg_cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let c = info.cwd.trim();
-            (!c.is_empty()).then_some(c)
-        })
-        .map(String::from);
+pub fn extract_conversation_id_from_argv(argv: &[String]) -> Option<String> {
+    extract_flag_value_from_argv(argv, &["--conversation"])
+}
+
+fn extract_session_id_from_argv(kind: AgentKind, argv: &[String]) -> Option<String> {
+    match kind {
+        AgentKind::Antigravity => extract_conversation_id_from_argv(argv),
+        AgentKind::Claude => {
+            extract_flag_value_from_argv(argv, &["--resume", "-r", "--session-id"])
+        }
+        AgentKind::Codex => extract_flag_value_from_argv(argv, &["--session", "--session-id"])
+            .or_else(|| extract_codex_resume_subcommand_id(argv)),
+        AgentKind::OpenCode => extract_flag_value_from_argv(argv, &["--session", "-s"]),
+        AgentKind::Freebuff => None,
+    }
+}
+
+fn extract_session_hint(kind: AgentKind, info: &TerminalInfo) -> AgySessionHint {
+    let conversation_id = extract_session_id_from_argv(kind, &info.fg_argv);
+    let cwd = effective_terminal_cwd(info).map(String::from);
     let title = {
         let t = info.title.trim();
         (!t.is_empty()).then(|| t.to_string())
     };
+    let is_working = matches!(
+        info.agent_state(),
+        AgentState::Working | AgentState::Blocked
+    );
+    let raw_status_secs = info.status_ms.map(|ms| ms / 1000).filter(|&s| s > 0);
+    let settled = !is_working && info.turn > 0;
+    let status_secs = settled.then_some(raw_status_secs).flatten();
+    let working_since_secs = is_working.then_some(raw_status_secs).flatten();
     AgySessionHint {
         conversation_id,
+        pinned_session_id: None,
         cwd,
         title,
+        status_secs,
+        working_since_secs,
+        is_working,
     }
+}
+
+#[cfg(test)]
+fn extract_agy_session_hint(info: &TerminalInfo) -> AgySessionHint {
+    extract_session_hint(
+        detect_agent_from_terminal(info).unwrap_or(AgentKind::Antigravity),
+        info,
+    )
 }
 
 #[cfg(test)]
@@ -346,14 +592,28 @@ pub fn detect_focused_agent(world: &World) -> Option<AgentKind> {
 }
 
 pub fn detect_agent_from_terminal(info: &TerminalInfo) -> Option<AgentKind> {
-    for candidate in [
-        info.status_app.as_deref(),
-        info.fg_name.as_deref(),
-        info.name.as_deref(),
-        Some(info.title.as_str()),
-    ]
-    .into_iter()
-    .flatten()
+    if let Some(kind) = info.status_app.as_deref().and_then(detect_agent_from_str) {
+        return Some(kind);
+    }
+    if let Some(kind) = info.fg_name.as_deref().and_then(detect_agent_from_str) {
+        return Some(kind);
+    }
+    let has_live_fg = info
+        .fg_name
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || info.fg_argv.iter().any(|s| !s.trim().is_empty());
+    if has_live_fg && !info.is_agent() {
+        return None;
+    }
+    for arg in info.fg_argv.iter().take(2) {
+        if let Some(kind) = detect_agent_from_str(arg) {
+            return Some(kind);
+        }
+    }
+    for candidate in [info.name.as_deref(), Some(info.title.as_str())]
+        .into_iter()
+        .flatten()
     {
         if let Some(kind) = detect_agent_from_str(candidate) {
             return Some(kind);
@@ -638,23 +898,129 @@ pub fn today_midnight_unix_secs(now_secs: u64, utc_offset_secs: i64) -> u64 {
 
 fn collect_quota_for_agent(
     kind: AgentKind,
-    agy_hint: Option<&AgySessionHint>,
+    hint: Option<&AgySessionHint>,
     cfg: &QuotaFileConfig,
     claude_cache: &mut ClaudeFileCache,
     agy_cache: &mut AgyFileCache,
 ) -> QuotaFetchOutcome {
     let now_secs = now_unix_secs();
     match kind {
-        AgentKind::Codex => QuotaFetchOutcome::Authoritative(collect_codex_metrics(now_secs)),
-        AgentKind::Claude => {
-            QuotaFetchOutcome::Authoritative(collect_claude_metrics(now_secs, cfg, claude_cache))
+        AgentKind::Codex => {
+            let (metrics, context, resolved_session_id) =
+                collect_codex_metrics_and_context(now_secs, hint);
+            QuotaFetchOutcome::Authoritative {
+                metrics,
+                context,
+                resolved_session_id,
+            }
         }
-        AgentKind::OpenCode => collect_opencode_metrics(now_secs, cfg),
-        AgentKind::Antigravity => QuotaFetchOutcome::Authoritative(collect_antigravity_metrics(
-            now_secs, agy_hint, agy_cache,
-        )),
-        AgentKind::Freebuff => QuotaFetchOutcome::Authoritative(collect_freebuff_metrics(now_secs)),
+        AgentKind::Claude => {
+            let (metrics, context, resolved_session_id) =
+                collect_claude_metrics_and_context(now_secs, cfg, claude_cache, hint);
+            QuotaFetchOutcome::Authoritative {
+                metrics,
+                context,
+                resolved_session_id,
+            }
+        }
+        AgentKind::OpenCode => collect_opencode_metrics(now_secs, cfg, hint),
+        AgentKind::Antigravity => {
+            let (metrics, context, resolved_session_id) =
+                collect_antigravity_metrics_and_context(now_secs, hint, agy_cache);
+            QuotaFetchOutcome::Authoritative {
+                metrics,
+                context,
+                resolved_session_id,
+            }
+        }
+        AgentKind::Freebuff => QuotaFetchOutcome::Authoritative {
+            metrics: collect_freebuff_metrics(now_secs),
+            context: None,
+            resolved_session_id: None,
+        },
     }
+}
+
+fn canonicalize_or_normalize_path(p: &str) -> PathBuf {
+    let trimmed = p.trim();
+    fs::canonicalize(trimmed).unwrap_or_else(|_| {
+        let stripped = trimmed.trim_end_matches(['/', '\\']);
+        if stripped.is_empty() && !trimmed.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(stripped)
+        }
+    })
+}
+
+const SETTLED_CONTEXT_MATCH_MAX_DIFF_SECS: u64 = 180;
+const SETTLED_CONTEXT_AMBIGUITY_MARGIN_SECS: u64 = 30;
+const WORKING_PIN_MAX_SKEW_SECS: u64 = 5;
+
+enum ContextResolutionMode<'a> {
+    Explicit(&'a str),
+    Settled(u64),
+    WorkingPin {
+        session_id: &'a str,
+        working_since_secs: u64,
+    },
+}
+
+fn resolve_context_mode<'a>(
+    explicit_session_id: Option<&'a str>,
+    pinned_session_id: Option<&'a str>,
+    status_secs: Option<u64>,
+    working_since_secs: Option<u64>,
+) -> Option<ContextResolutionMode<'a>> {
+    if let Some(sid) = explicit_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(ContextResolutionMode::Explicit(sid));
+    }
+    if let Some(target) = status_secs {
+        return Some(ContextResolutionMode::Settled(target));
+    }
+    if let (Some(pid), Some(work_start)) = (
+        pinned_session_id.map(str::trim).filter(|s| !s.is_empty()),
+        working_since_secs,
+    ) {
+        return Some(ContextResolutionMode::WorkingPin {
+            session_id: pid,
+            working_since_secs: work_start,
+        });
+    }
+    None
+}
+
+struct SettledContextCandidate {
+    diff: u64,
+    eff_ts: u64,
+    mtime: SystemTime,
+    context: ContextUsage,
+    session_id: Option<String>,
+}
+
+fn select_unambiguous_settled_context(
+    mut candidates: Vec<SettledContextCandidate>,
+) -> (Option<ContextUsage>, Option<String>) {
+    candidates.sort_by_key(|c| {
+        (
+            c.diff,
+            std::cmp::Reverse(c.eff_ts),
+            std::cmp::Reverse(c.mtime),
+        )
+    });
+    let Some(best) = candidates.first() else {
+        return (None, None);
+    };
+    if let Some(second) = candidates.get(1) {
+        if second.diff
+            <= best
+                .diff
+                .saturating_add(SETTLED_CONTEXT_AMBIGUITY_MARGIN_SECS)
+        {
+            return (None, None);
+        }
+    }
+    (Some(best.context), best.session_id.clone())
 }
 
 fn collect_recursive_files(
@@ -814,28 +1180,308 @@ fn codex_home_dir() -> Option<PathBuf> {
         .or_else(|| home_dir().map(|h| h.join(".codex")))
 }
 
-fn collect_codex_metrics(now_secs: u64) -> Vec<QuotaMetric> {
-    let Some(codex_home) = codex_home_dir() else {
-        return Vec::new();
-    };
-    let sessions_dir = codex_home.join("sessions");
-    collect_codex_metrics_from_sessions_dir(&sessions_dir, now_secs)
+struct CodexSessionMeta {
+    session_id: Option<String>,
+    cwd: PathBuf,
+    context_window: Option<u64>,
 }
 
-fn collect_opencode_metrics(_now_secs: u64, cfg: &QuotaFileConfig) -> QuotaFetchOutcome {
+fn read_codex_session_meta(path: &Path) -> Option<CodexSessionMeta> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(64 * 1024));
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let val: Value = serde_json::from_str(line.trim()).ok()?;
+    let payload = val.get("payload").unwrap_or(&val);
+    let is_subagent = payload.get("source").is_some_and(|src| match src {
+        Value::String(s) => s.to_ascii_lowercase().contains("subagent"),
+        Value::Object(map) => map.contains_key("subagent"),
+        _ => false,
+    }) || payload
+        .get("parent_thread_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if is_subagent {
+        return None;
+    }
+    let cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())?;
+    let context_window = payload
+        .get("context_window")
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0);
+    let session_id = payload
+        .get("id")
+        .or_else(|| payload.get("session_id"))
+        .or_else(|| val.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+    Some(CodexSessionMeta {
+        session_id,
+        cwd: canonicalize_or_normalize_path(cwd),
+        context_window,
+    })
+}
+
+fn read_codex_latest_token_count_in_tail(
+    path: &Path,
+    meta_window: Option<u64>,
+    mtime_secs: u64,
+) -> Option<(u64, ContextUsage)> {
+    let tail = read_tail_string(path, 256 * 1024)?;
+    for line in tail.lines().rev() {
+        if !line.contains("\"token_count\"") && !line.contains("\"last_token_usage\"") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(payload) = val.get("payload") else {
+            continue;
+        };
+        let is_tc = payload.get("type").and_then(Value::as_str) == Some("token_count")
+            || payload.get("info").is_some();
+        if !is_tc {
+            continue;
+        }
+        let Some(info) = payload.get("info").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let Some(tokens) = info
+            .get("last_token_usage")
+            .and_then(|l| l.get("input_tokens"))
+            .and_then(Value::as_u64)
+            .filter(|&t| t > 0)
+        else {
+            continue;
+        };
+        let window = info
+            .get("model_context_window")
+            .and_then(Value::as_u64)
+            .filter(|&w| w > 0)
+            .or(meta_window);
+        let event_ts = val
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_utc_iso8601_secs)
+            .or_else(|| val.get("timestamp").and_then(Value::as_u64));
+        return Some((
+            event_ts.unwrap_or(mtime_secs),
+            ContextUsage { tokens, window },
+        ));
+    }
+    None
+}
+
+fn collect_codex_context_and_session_from_sessions_dir(
+    sessions_dir: &Path,
+    cwd: &str,
+    explicit_session_id: Option<&str>,
+    pinned_session_id: Option<&str>,
+    status_secs: Option<u64>,
+    working_since_secs: Option<u64>,
+    now_secs: u64,
+) -> (Option<ContextUsage>, Option<String>) {
+    let Some(mode) = resolve_context_mode(
+        explicit_session_id,
+        pinned_session_id,
+        status_secs,
+        working_since_secs,
+    ) else {
+        return (None, None);
+    };
+    if !sessions_dir.is_dir() || cwd.trim().is_empty() {
+        return (None, None);
+    }
+    let target_cwd = canonicalize_or_normalize_path(cwd);
+    let min_mtime = UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(7 * 86_400));
+    let mut files = Vec::new();
+    collect_recursive_files(sessions_dir, "jsonl", Some(min_mtime), &mut files);
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut direct_best: Option<(u64, SystemTime, ContextUsage, Option<String>)> = None;
+    let mut settled_candidates = Vec::new();
+    let mut scanned_cwd_matches = 0usize;
+
+    for (mtime, path) in files.into_iter().take(256) {
+        let Some(meta) = read_codex_session_meta(&path) else {
+            continue;
+        };
+        if meta.cwd != target_cwd {
+            continue;
+        }
+        scanned_cwd_matches += 1;
+        if scanned_cwd_matches > 64 {
+            break;
+        }
+        match mode {
+            ContextResolutionMode::Explicit(sid)
+            | ContextResolutionMode::WorkingPin {
+                session_id: sid, ..
+            } if meta.session_id.as_deref() != Some(sid) => {
+                continue;
+            }
+            _ => {}
+        }
+        let mtime_secs = mtime
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let Some((eff_ts, ctx)) =
+            read_codex_latest_token_count_in_tail(&path, meta.context_window, mtime_secs)
+        else {
+            continue;
+        };
+        match mode {
+            ContextResolutionMode::Explicit(_) => {
+                if direct_best
+                    .as_ref()
+                    .is_none_or(|(prev_ts, prev_m, _, _)| (eff_ts, mtime) > (*prev_ts, *prev_m))
+                {
+                    direct_best = Some((eff_ts, mtime, ctx, meta.session_id));
+                }
+            }
+            ContextResolutionMode::WorkingPin {
+                working_since_secs: work_start,
+                ..
+            } => {
+                if eff_ts >= work_start.saturating_sub(WORKING_PIN_MAX_SKEW_SECS)
+                    && direct_best
+                        .as_ref()
+                        .is_none_or(|(prev_ts, prev_m, _, _)| (eff_ts, mtime) > (*prev_ts, *prev_m))
+                {
+                    direct_best = Some((eff_ts, mtime, ctx, meta.session_id));
+                }
+            }
+            ContextResolutionMode::Settled(target) => {
+                let diff = eff_ts.abs_diff(target);
+                if diff <= SETTLED_CONTEXT_MATCH_MAX_DIFF_SECS {
+                    settled_candidates.push(SettledContextCandidate {
+                        diff,
+                        eff_ts,
+                        mtime,
+                        context: ctx,
+                        session_id: meta.session_id,
+                    });
+                }
+            }
+        }
+    }
+
+    match mode {
+        ContextResolutionMode::Explicit(_) | ContextResolutionMode::WorkingPin { .. } => {
+            match direct_best {
+                Some((_, _, ctx, sid)) => (Some(ctx), sid),
+                None => (None, None),
+            }
+        }
+        ContextResolutionMode::Settled(_) => select_unambiguous_settled_context(settled_candidates),
+    }
+}
+
+#[cfg(test)]
+pub fn collect_codex_context_from_sessions_dir(
+    sessions_dir: &Path,
+    cwd: &str,
+    status_secs: Option<u64>,
+    now_secs: u64,
+) -> Option<ContextUsage> {
+    collect_codex_context_and_session_from_sessions_dir(
+        sessions_dir,
+        cwd,
+        None,
+        None,
+        status_secs,
+        None,
+        now_secs,
+    )
+    .0
+}
+
+fn collect_codex_metrics_and_context(
+    now_secs: u64,
+    hint: Option<&AgySessionHint>,
+) -> (Vec<QuotaMetric>, Option<ContextUsage>, Option<String>) {
+    let Some(codex_home) = codex_home_dir() else {
+        return (Vec::new(), None, None);
+    };
+    let sessions_dir = codex_home.join("sessions");
+    let metrics = collect_codex_metrics_from_sessions_dir(&sessions_dir, now_secs);
+    let (context, resolved_sid) = hint
+        .and_then(|h| h.cwd.as_deref())
+        .map(|cwd| {
+            collect_codex_context_and_session_from_sessions_dir(
+                &sessions_dir,
+                cwd,
+                hint.and_then(|h| h.conversation_id.as_deref()),
+                hint.and_then(|h| h.pinned_session_id.as_deref()),
+                hint.and_then(|h| h.status_secs),
+                hint.and_then(|h| h.working_since_secs),
+                now_secs,
+            )
+        })
+        .unwrap_or((None, None));
+    (metrics, context, resolved_sid)
+}
+
+fn collect_opencode_metrics(
+    now_secs: u64,
+    cfg: &QuotaFileConfig,
+    hint: Option<&AgySessionHint>,
+) -> QuotaFetchOutcome {
     let Some(home) = home_dir() else {
-        return QuotaFetchOutcome::Authoritative(Vec::new());
+        return QuotaFetchOutcome::Authoritative {
+            metrics: Vec::new(),
+            context: None,
+            resolved_session_id: None,
+        };
     };
     let db_path = home.join(".local/share/opencode/opencode.db");
     if !db_path.is_file() {
-        return QuotaFetchOutcome::Authoritative(Vec::new());
+        return QuotaFetchOutcome::Authoritative {
+            metrics: Vec::new(),
+            context: None,
+            resolved_session_id: None,
+        };
+    }
+    collect_opencode_metrics_from_db(&db_path, now_secs, cfg, hint)
+}
+
+fn collect_opencode_metrics_from_db(
+    db_path: &Path,
+    _now_secs: u64,
+    cfg: &QuotaFileConfig,
+    hint: Option<&AgySessionHint>,
+) -> QuotaFetchOutcome {
+    if !db_path.is_file() {
+        return QuotaFetchOutcome::Authoritative {
+            metrics: Vec::new(),
+            context: None,
+            resolved_session_id: None,
+        };
     }
     let daily_limit = cfg.opencode_daily_requests.unwrap_or(200).max(1);
     let limit_5h = cfg.opencode_5h_requests.unwrap_or(80).max(1);
 
     let script = r#"
-import sqlite3, json, sys, time, datetime
+import sqlite3, json, sys, time, datetime, os
 db_path = sys.argv[1]
+cwd_arg = sys.argv[2] if len(sys.argv) > 2 else ""
+session_id_arg = sys.argv[3] if len(sys.argv) > 3 else ""
+status_secs_arg = sys.argv[4] if len(sys.argv) > 4 else ""
+pinned_id_arg = sys.argv[5] if len(sys.argv) > 5 else ""
+working_since_secs_arg = sys.argv[6] if len(sys.argv) > 6 else ""
 now_ms = int(time.time() * 1000)
 now_dt = datetime.datetime.now()
 midnight_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -863,12 +1509,132 @@ for ts, raw in rows:
     if ts >= five_h_ms:
         five_reqs += 1
         five_toks += t
-print(json.dumps({"day_reqs": day_reqs, "day_toks": day_toks, "five_reqs": five_reqs, "five_toks": five_toks}))
+
+context_tokens = None
+resolved_sid = None
+explicit_sid = session_id_arg.strip()
+pinned_sid = pinned_id_arg.strip()
+target_secs = None
+if status_secs_arg.strip():
+    try:
+        target_secs = int(status_secs_arg.strip())
+    except ValueError:
+        target_secs = None
+work_start_secs = None
+if working_since_secs_arg.strip():
+    try:
+        work_start_secs = int(working_since_secs_arg.strip())
+    except ValueError:
+        work_start_secs = None
+
+def to_secs(ts):
+    if not ts:
+        return 0
+    return int(ts // 1000) if ts > 10_000_000_000 else int(ts)
+
+def latest_session_ctx(sid):
+    msg_rows = conn.execute(
+        "SELECT time_created, data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 5",
+        (sid,),
+    ).fetchall()
+    for msg_ts, raw in msg_rows:
+        try:
+            d = json.loads(raw)
+        except Exception:
+            continue
+        toks_obj = d.get("tokens") or {}
+        if not isinstance(toks_obj, dict):
+            continue
+        cache = toks_obj.get("cache") if isinstance(toks_obj.get("cache"), dict) else {}
+        ctx = int(toks_obj.get("input") or 0) + int(cache.get("read") or toks_obj.get("cache_read") or 0) + int(cache.get("write") or toks_obj.get("cache_write") or 0)
+        if ctx > 0:
+            return ctx, to_secs(msg_ts)
+    return None, 0
+
+if explicit_sid or (cwd_arg.strip() and target_secs is not None) or (pinned_sid and cwd_arg.strip() and work_start_secs is not None):
+    try:
+        norm_cwd = os.path.realpath(cwd_arg.strip()) if cwd_arg.strip() else ""
+        sess_cols = {r[1] for r in conn.execute("PRAGMA table_info(session)").fetchall()}
+        msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(session_message)").fetchall()}
+        if {"id", "directory"}.issubset(sess_cols) and {"session_id", "type", "time_created", "data"}.issubset(msg_cols):
+            has_parent = "parent_id" in sess_cols
+            parent_cond = "(parent_id IS NULL OR parent_id = '')" if has_parent else "1=1"
+            if explicit_sid:
+                srow = conn.execute(
+                    f"SELECT id, directory FROM session WHERE id = ? AND {parent_cond}",
+                    (explicit_sid,),
+                ).fetchone()
+                if srow:
+                    s_dir = srow[1]
+                    cwd_ok = (not norm_cwd) or (isinstance(s_dir, str) and s_dir.strip() and os.path.realpath(s_dir.strip()) == norm_cwd)
+                    if cwd_ok:
+                        ctx, _ = latest_session_ctx(explicit_sid)
+                        if ctx:
+                            context_tokens = ctx
+                            resolved_sid = explicit_sid
+            elif norm_cwd and target_secs is not None:
+                order_col = "time_updated" if "time_updated" in sess_cols else ("time_created" if "time_created" in sess_cols else "id")
+                parent_sids = [
+                    sid for sid, d in conn.execute(f"SELECT id, directory FROM session WHERE {parent_cond} ORDER BY {order_col} DESC").fetchall()
+                    if isinstance(d, str) and d.strip() and os.path.realpath(d.strip()) == norm_cwd
+                ]
+                candidates = []
+                for sid in parent_sids[:32]:
+                    ctx, ts_s = latest_session_ctx(sid)
+                    if ctx and ts_s > 0:
+                        diff = abs(ts_s - target_secs)
+                        if diff <= 180:
+                            candidates.append((diff, -ts_s, sid, ctx))
+                candidates.sort()
+                if len(candidates) == 1 or (len(candidates) >= 2 and candidates[1][0] > candidates[0][0] + 30):
+                    context_tokens = candidates[0][3]
+                    resolved_sid = candidates[0][2]
+            elif norm_cwd and pinned_sid and work_start_secs is not None:
+                srow = conn.execute(
+                    f"SELECT id, directory FROM session WHERE id = ? AND {parent_cond}",
+                    (pinned_sid,),
+                ).fetchone()
+                if srow:
+                    s_dir = srow[1]
+                    cwd_ok = isinstance(s_dir, str) and s_dir.strip() and os.path.realpath(s_dir.strip()) == norm_cwd
+                    if cwd_ok:
+                        ctx, ts_s = latest_session_ctx(pinned_sid)
+                        if ctx and ts_s > 0 and ts_s >= max(0, work_start_secs - 5):
+                            context_tokens = ctx
+                            resolved_sid = pinned_sid
+    except Exception:
+        pass
+
+print(json.dumps({"day_reqs": day_reqs, "day_toks": day_toks, "five_reqs": five_reqs, "five_toks": five_toks, "context_tokens": context_tokens, "context_session_id": resolved_sid}))
 "#;
 
+    let cwd_arg = hint.and_then(|h| h.cwd.as_deref()).unwrap_or("");
+    let session_id_arg = hint
+        .and_then(|h| h.conversation_id.as_deref())
+        .unwrap_or("");
+    let status_secs_arg = hint
+        .and_then(|h| h.status_secs)
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let pinned_id_arg = hint
+        .and_then(|h| h.pinned_session_id.as_deref())
+        .unwrap_or("");
+    let working_since_secs_arg = hint
+        .and_then(|h| h.working_since_secs)
+        .map(|s| s.to_string())
+        .unwrap_or_default();
     let Some(stdout) = run_command_stdout_with_timeout(
         "python3",
-        [OsStr::new("-c"), OsStr::new(script), db_path.as_os_str()],
+        [
+            OsStr::new("-c"),
+            OsStr::new(script),
+            db_path.as_os_str(),
+            OsStr::new(cwd_arg),
+            OsStr::new(session_id_arg),
+            OsStr::new(&status_secs_arg),
+            OsStr::new(pinned_id_arg),
+            OsStr::new(&working_since_secs_arg),
+        ],
         QUOTA_LOCAL_HELPER_TIMEOUT,
     ) else {
         return QuotaFetchOutcome::TransientError;
@@ -880,30 +1646,48 @@ print(json.dumps({"day_reqs": day_reqs, "day_toks": day_toks, "five_reqs": five_
     let day_toks = val.get("day_toks").and_then(Value::as_u64).unwrap_or(0);
     let five_reqs = val.get("five_reqs").and_then(Value::as_u64).unwrap_or(0);
     let five_toks = val.get("five_toks").and_then(Value::as_u64).unwrap_or(0);
+    let context = val
+        .get("context_tokens")
+        .and_then(Value::as_u64)
+        .filter(|&t| t > 0)
+        .map(|tokens| ContextUsage {
+            tokens,
+            window: None,
+        });
+    let resolved_session_id = val
+        .get("context_session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
     let day_used_pct = ((day_reqs as f64 / daily_limit as f64) * 100.0).clamp(0.0, 100.0);
     let five_used_pct = ((five_reqs as f64 / limit_5h as f64) * 100.0).clamp(0.0, 100.0);
 
-    QuotaFetchOutcome::Authoritative(vec![
-        QuotaMetric {
-            window_label: "今日".to_string(),
-            remaining_percent: (100.0 - day_used_pct).clamp(0.0, 100.0),
-            value_text: None,
-            detail: Some(format!(
-                "{day_reqs}/{daily_limit} · {}",
-                format_tokens(day_toks)
-            )),
-        },
-        QuotaMetric {
-            window_label: "5h".to_string(),
-            remaining_percent: (100.0 - five_used_pct).clamp(0.0, 100.0),
-            value_text: None,
-            detail: Some(format!(
-                "{five_reqs}/{limit_5h} · {}",
-                format_tokens(five_toks)
-            )),
-        },
-    ])
+    QuotaFetchOutcome::Authoritative {
+        metrics: vec![
+            QuotaMetric {
+                window_label: "今日".to_string(),
+                remaining_percent: (100.0 - day_used_pct).clamp(0.0, 100.0),
+                value_text: None,
+                detail: Some(format!(
+                    "{day_reqs}/{daily_limit} · {}",
+                    format_tokens(day_toks)
+                )),
+            },
+            QuotaMetric {
+                window_label: "5h".to_string(),
+                remaining_percent: (100.0 - five_used_pct).clamp(0.0, 100.0),
+                value_text: None,
+                detail: Some(format!(
+                    "{five_reqs}/{limit_5h} · {}",
+                    format_tokens(five_toks)
+                )),
+            },
+        ],
+        context,
+        resolved_session_id,
+    }
 }
 
 type ClaudeFileEntry = (SystemTime, u64, Vec<(String, u64, u64)>);
@@ -993,6 +1777,139 @@ fn parse_claude_file_records(
             .map(|(k, (ts, t))| (k, ts, t))
             .collect(),
     )
+}
+
+fn is_claude_subagent_transcript_path(path: &Path) -> bool {
+    if path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("subagents"))
+    }) {
+        return true;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("agent-"))
+}
+
+fn read_claude_head_cwd(path: &Path) -> Option<PathBuf> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(64 * 1024));
+    let mut line = String::new();
+    for _ in 0..16 {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        if !line.contains("\"cwd\"") {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if let Some(cwd) = val
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(canonicalize_or_normalize_path(cwd));
+            }
+        }
+    }
+    None
+}
+
+fn parse_claude_file_tail_context(
+    path: &Path,
+    target_cwd: &Path,
+    mtime_secs: u64,
+) -> Option<(Option<String>, u64, ContextUsage)> {
+    let tail = read_tail_string(path, 256 * 1024)?;
+    let mut head_cwd_loaded = false;
+    let mut head_cwd: Option<PathBuf> = None;
+
+    for line in tail.lines().rev() {
+        if !line.contains("\"usage\"") {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let is_sidechain = obj
+            .get("isSidechain")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || obj
+                .get("agentId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+        if is_sidechain {
+            continue;
+        }
+        let line_cwd = obj
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(canonicalize_or_normalize_path);
+        let matches_cwd = if let Some(ref lc) = line_cwd {
+            lc == target_cwd
+        } else {
+            if !head_cwd_loaded {
+                head_cwd = read_claude_head_cwd(path);
+                head_cwd_loaded = true;
+            }
+            head_cwd.as_deref() == Some(target_cwd)
+        };
+        if !matches_cwd {
+            continue;
+        }
+        let msg = obj.get("message");
+        let Some(u) = msg
+            .and_then(|m| m.get("usage"))
+            .or_else(|| obj.get("usage"))
+            .filter(|v| v.is_object())
+        else {
+            continue;
+        };
+        let tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
+            + u.get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+            + u.get("cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+        if tokens == 0 {
+            continue;
+        }
+        let session_id = obj
+            .get("sessionId")
+            .or_else(|| obj.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
+        let ts = obj
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_utc_iso8601_secs)
+            .or_else(|| obj.get("timestamp").and_then(Value::as_u64))
+            .unwrap_or(mtime_secs);
+        return Some((
+            session_id,
+            ts,
+            ContextUsage {
+                tokens,
+                window: None,
+            },
+        ));
+    }
+    None
 }
 
 #[allow(dead_code)]
@@ -1127,16 +2044,164 @@ pub fn collect_claude_metrics_from_dir_cached(
     ]
 }
 
-fn collect_claude_metrics(
+fn collect_claude_context_and_session_from_dir(
+    projects_dir: &Path,
+    cwd: &str,
+    explicit_session_id: Option<&str>,
+    pinned_session_id: Option<&str>,
+    status_secs: Option<u64>,
+    working_since_secs: Option<u64>,
+    now_secs: u64,
+) -> (Option<ContextUsage>, Option<String>) {
+    let Some(mode) = resolve_context_mode(
+        explicit_session_id,
+        pinned_session_id,
+        status_secs,
+        working_since_secs,
+    ) else {
+        return (None, None);
+    };
+    if !projects_dir.is_dir() || cwd.trim().is_empty() {
+        return (None, None);
+    }
+    let target_cwd = canonicalize_or_normalize_path(cwd);
+    let min_mtime = UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(7 * 86_400));
+    let mut files = Vec::new();
+    collect_recursive_files(projects_dir, "jsonl", Some(min_mtime), &mut files);
+    files.retain(|(_, path)| !is_claude_subagent_transcript_path(path));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut direct_best: Option<(u64, SystemTime, ContextUsage, Option<String>)> = None;
+    let mut settled_candidates = Vec::new();
+    let mut scanned_cwd_matches = 0usize;
+
+    for (mtime, path) in files.into_iter().take(256) {
+        if let Some(hc) = read_claude_head_cwd(&path) {
+            if hc != target_cwd {
+                continue;
+            }
+            scanned_cwd_matches += 1;
+            if scanned_cwd_matches > 32 {
+                break;
+            }
+        }
+        let mtime_secs = mtime
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(now_secs);
+        let Some((sess_id, eff_ts, ctx)) =
+            parse_claude_file_tail_context(&path, &target_cwd, mtime_secs)
+        else {
+            continue;
+        };
+        match mode {
+            ContextResolutionMode::Explicit(target_sid) => {
+                let matches_sid = sess_id.as_deref() == Some(target_sid)
+                    || path.file_stem().and_then(|s| s.to_str()) == Some(target_sid);
+                if matches_sid
+                    && direct_best
+                        .as_ref()
+                        .is_none_or(|(prev_ts, prev_m, _, _)| (eff_ts, mtime) > (*prev_ts, *prev_m))
+                {
+                    direct_best = Some((
+                        eff_ts,
+                        mtime,
+                        ctx,
+                        sess_id.or_else(|| Some(target_sid.to_string())),
+                    ));
+                }
+            }
+            ContextResolutionMode::WorkingPin {
+                session_id: pid,
+                working_since_secs: work_start,
+            } => {
+                let matches_sid = sess_id.as_deref() == Some(pid)
+                    || path.file_stem().and_then(|s| s.to_str()) == Some(pid);
+                if matches_sid
+                    && eff_ts >= work_start.saturating_sub(WORKING_PIN_MAX_SKEW_SECS)
+                    && direct_best
+                        .as_ref()
+                        .is_none_or(|(prev_ts, prev_m, _, _)| (eff_ts, mtime) > (*prev_ts, *prev_m))
+                {
+                    direct_best = Some((
+                        eff_ts,
+                        mtime,
+                        ctx,
+                        sess_id.or_else(|| Some(pid.to_string())),
+                    ));
+                }
+            }
+            ContextResolutionMode::Settled(target) => {
+                let diff = eff_ts.abs_diff(target);
+                if diff <= SETTLED_CONTEXT_MATCH_MAX_DIFF_SECS {
+                    settled_candidates.push(SettledContextCandidate {
+                        diff,
+                        eff_ts,
+                        mtime,
+                        context: ctx,
+                        session_id: sess_id,
+                    });
+                }
+            }
+        }
+    }
+
+    match mode {
+        ContextResolutionMode::Explicit(_) | ContextResolutionMode::WorkingPin { .. } => {
+            match direct_best {
+                Some((_, _, ctx, sid)) => (Some(ctx), sid),
+                None => (None, None),
+            }
+        }
+        ContextResolutionMode::Settled(_) => select_unambiguous_settled_context(settled_candidates),
+    }
+}
+
+#[cfg(test)]
+pub fn collect_claude_context_from_dir(
+    projects_dir: &Path,
+    cwd: &str,
+    status_secs: Option<u64>,
+    now_secs: u64,
+) -> Option<ContextUsage> {
+    collect_claude_context_and_session_from_dir(
+        projects_dir,
+        cwd,
+        None,
+        None,
+        status_secs,
+        None,
+        now_secs,
+    )
+    .0
+}
+
+fn collect_claude_metrics_and_context(
     now_secs: u64,
     cfg: &QuotaFileConfig,
     cache: &mut ClaudeFileCache,
-) -> Vec<QuotaMetric> {
+    hint: Option<&AgySessionHint>,
+) -> (Vec<QuotaMetric>, Option<ContextUsage>, Option<String>) {
     let Some(home) = home_dir() else {
-        return Vec::new();
+        return (Vec::new(), None, None);
     };
     let projects_dir = home.join(".claude/projects");
-    collect_claude_metrics_from_dir_cached(&projects_dir, now_secs, cfg, cache)
+    let metrics = collect_claude_metrics_from_dir_cached(&projects_dir, now_secs, cfg, cache);
+    let (context, resolved_sid) = hint
+        .and_then(|h| h.cwd.as_deref())
+        .map(|cwd| {
+            collect_claude_context_and_session_from_dir(
+                &projects_dir,
+                cwd,
+                hint.and_then(|h| h.conversation_id.as_deref()),
+                hint.and_then(|h| h.pinned_session_id.as_deref()),
+                hint.and_then(|h| h.status_secs),
+                hint.and_then(|h| h.working_since_secs),
+                now_secs,
+            )
+        })
+        .unwrap_or((None, None));
+    (metrics, context, resolved_sid)
 }
 
 #[derive(serde::Deserialize)]
@@ -1156,6 +2221,7 @@ struct AgyTranscriptLine<'a> {
     timestamp: Option<AgyTimestamp<'a>>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
 }
 
 fn extract_agy_timestamp(ts: Option<AgyTimestamp<'_>>) -> Option<u64> {
@@ -1165,7 +2231,7 @@ fn extract_agy_timestamp(ts: Option<AgyTimestamp<'_>>) -> Option<u64> {
     }
 }
 
-fn parse_antigravity_transcript_step(line: &str) -> Option<(u64, u64)> {
+fn parse_antigravity_transcript_step(line: &str) -> Option<(u64, u64, u64)> {
     if !line.contains("\"PLANNER_RESPONSE\"") {
         return None;
     }
@@ -1175,11 +2241,12 @@ fn parse_antigravity_transcript_step(line: &str) -> Option<(u64, u64)> {
     }
     let ts = extract_agy_timestamp(parsed.created_at)
         .or_else(|| extract_agy_timestamp(parsed.timestamp))?;
-    let tokens = parsed
-        .input_tokens
-        .unwrap_or(0)
-        .saturating_add(parsed.output_tokens.unwrap_or(0));
-    Some((ts, tokens))
+    let in_toks = parsed.input_tokens.unwrap_or(0);
+    let out_toks = parsed.output_tokens.unwrap_or(0);
+    let cache_read = parsed.cache_read_tokens.unwrap_or(0);
+    let billable = in_toks.saturating_add(out_toks);
+    let context = in_toks.saturating_add(cache_read);
+    Some((ts, billable, context))
 }
 
 #[cfg(test)]
@@ -1191,7 +2258,7 @@ pub fn count_antigravity_transcript_steps_in_str(
     let mut steps_5h = 0u64;
     let mut steps_day = 0u64;
     for line in text.lines() {
-        let Some((ts, _)) = parse_antigravity_transcript_step(line) else {
+        let Some((ts, _, _)) = parse_antigravity_transcript_step(line) else {
             continue;
         };
         if ts >= midnight_secs {
@@ -1204,14 +2271,14 @@ pub fn count_antigravity_transcript_steps_in_str(
     (steps_5h, steps_day)
 }
 
-type AgyFileEntry = (SystemTime, u64, Vec<(u64, u64)>);
+type AgyFileEntry = (SystemTime, u64, Vec<(u64, u64, u64)>);
 
 #[derive(Default)]
 pub struct AgyFileCache {
     entries: HashMap<PathBuf, AgyFileEntry>,
 }
 
-fn parse_antigravity_transcript_file_records(path: &Path) -> Option<Vec<(u64, u64)>> {
+fn parse_antigravity_transcript_file_records(path: &Path) -> Option<Vec<(u64, u64, u64)>> {
     let file = File::open(path).ok()?;
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
@@ -1233,29 +2300,94 @@ fn parse_antigravity_transcript_file_records(path: &Path) -> Option<Vec<(u64, u6
     Some(records)
 }
 
-pub fn resolve_antigravity_session_ids(agy_root: &Path, hint: &AgySessionHint) -> HashSet<String> {
-    let fallback_ids = || {
-        let mut set = HashSet::new();
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedAgySession {
+    pub root_id: Option<String>,
+    pub all_ids: HashSet<String>,
+    pub context_ambiguous: bool,
+}
+
+pub fn resolve_antigravity_session_with_root(
+    agy_root: &Path,
+    hint: &AgySessionHint,
+) -> ResolvedAgySession {
+    let fallback = || {
+        let mut all_ids = HashSet::new();
+        let mut root_id = None;
         if let Some(id) = hint
             .conversation_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            set.insert(id.to_string());
+            root_id = Some(id.to_string());
+            all_ids.insert(id.to_string());
         }
-        set
+        let context_ambiguous = root_id.is_none();
+        ResolvedAgySession {
+            root_id,
+            all_ids,
+            context_ambiguous,
+        }
     };
 
     let db_path = agy_root.join("conversation_summaries.db");
     if !db_path.is_file() {
-        return fallback_ids();
+        return fallback();
     }
 
     let script = r#"
-import json, os, sqlite3, sys, urllib.parse
+import datetime, json, os, re, sqlite3, sys, urllib.parse
 
-db_path, explicit_id, cwd_arg, title_arg = sys.argv[1:5]
+db_path, explicit_id, cwd_arg, title_arg, target_secs_arg, is_working_arg, pinned_id_arg = sys.argv[1:8]
+is_working = is_working_arg.strip() == "1"
+pinned_id = pinned_id_arg.strip()
+target_secs = None
+if target_secs_arg.strip():
+    try:
+        target_secs = int(target_secs_arg.strip())
+    except ValueError:
+        target_secs = None
+
+def parse_ts_secs(s):
+    if not s:
+        return 0
+    txt = str(s).strip().replace("Z", "+00:00")
+    txt = re.sub(r"\.\d+", "", txt)
+    try:
+        dt = datetime.datetime.fromisoformat(txt)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        return 0
+
+def read_last_event_ts(tp):
+    try:
+        sz = os.path.getsize(tp)
+        with open(tp, "rb") as f:
+            if sz > 65536:
+                f.seek(sz - 65536)
+            chunk = f.read().decode("utf-8", "replace")
+        for line in reversed(chunk.splitlines()):
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                obj = json.loads(s)
+            except Exception:
+                continue
+            val = obj.get("created_at") if obj.get("created_at") is not None else obj.get("timestamp")
+            if isinstance(val, (int, float)) and val > 0:
+                return int(val)
+            if isinstance(val, str):
+                ts = parse_ts_secs(val)
+                if ts > 0:
+                    return ts
+    except OSError:
+        pass
+    return 0
+
 conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
 rows = conn.execute(
     "SELECT conversation_id, title, workspace_uris, parent_conversation_id, not_fully_idle, last_modified_time "
@@ -1281,10 +2413,12 @@ for cid, row_title, wuri, pid, active, lmt in rows:
         top_rows.append((cid, row_title or "", wuri or "", int(bool(active)), str(lmt or "")))
 
 target_id = explicit_id.strip() or None
+context_ambiguous = False
 if target_id is None:
     norm_cwd = os.path.realpath(cwd_arg.strip()) if cwd_arg.strip() else ""
     title_lower = title_arg.strip().lower()
     best = None
+    candidates = []
     for cid, row_title, wuri, active, lmt in top_rows:
         paths = []
         try:
@@ -1317,11 +2451,56 @@ if target_id is None:
             tier = 1
         else:
             continue
-        score = (tier, active, lmt, cid)
+        if target_secs is not None:
+            tp = os.path.join(os.path.dirname(db_path), "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+            ev_ts = read_last_event_ts(tp)
+            if ev_ts == 0:
+                try:
+                    ev_ts = int(os.path.getmtime(tp))
+                except OSError:
+                    ev_ts = 0
+            eff_ts = max(parse_ts_secs(lmt), ev_ts)
+            diff = abs(eff_ts - target_secs) if eff_ts > 0 else 10**12
+            close = 1 if diff <= 3600 else 0
+            score = (tier, close, -diff, active, lmt, cid)
+            candidates.append((score, cid, tier, active, diff, close))
+        else:
+            score = (tier, active, lmt, cid)
+            candidates.append((score, cid, tier, active, None, 0))
         if best is None or score > best[0]:
             best = (score, cid)
-    if best is not None:
+    if best is None:
+        context_ambiguous = True
+    else:
         target_id = best[1]
+        best_score = best[0]
+        best_tier = best_score[0]
+        winning_tier = [c for c in candidates if c[2] == best_tier]
+        if target_secs is not None:
+            best_close = best_score[1]
+            best_diff = -best_score[2]
+            if best_close == 0 or (best_tier != 4 and best_diff > 180):
+                context_ambiguous = True
+            else:
+                close_diffs = sorted(c[4] for c in winning_tier if c[5] == 1)
+                if len(close_diffs) >= 2 and close_diffs[1] <= close_diffs[0] + 30:
+                    context_ambiguous = True
+        else:
+            active_in_tier = [c for c in winning_tier if c[3] == 1]
+            if best_tier == 4:
+                if len(winning_tier) > 1 and len(active_in_tier) != 1:
+                    context_ambiguous = True
+            elif is_working:
+                if pinned_id and any(c[1] == pinned_id for c in active_in_tier):
+                    target_id = pinned_id
+                    context_ambiguous = False
+                elif len(active_in_tier) == 1:
+                    target_id = active_in_tier[0][1]
+                    context_ambiguous = False
+                else:
+                    context_ambiguous = True
+            else:
+                context_ambiguous = True
 
 out = []
 if target_id:
@@ -1334,12 +2513,15 @@ if target_id:
             if ch not in seen:
                 seen.add(ch)
                 queue.append(ch)
-print(json.dumps(out))
+print(json.dumps({"root": target_id, "ids": out, "context_ambiguous": context_ambiguous}))
 "#;
 
     let explicit_arg = hint.conversation_id.as_deref().unwrap_or("");
     let cwd_arg = hint.cwd.as_deref().unwrap_or("");
     let title_arg = hint.title.as_deref().unwrap_or("");
+    let target_secs_arg = hint.status_secs.map(|s| s.to_string()).unwrap_or_default();
+    let is_working_arg = if hint.is_working { "1" } else { "0" };
+    let pinned_id_arg = hint.pinned_session_id.as_deref().unwrap_or("");
     let Some(stdout) = run_command_stdout_with_timeout(
         "python3",
         [
@@ -1349,18 +2531,49 @@ print(json.dumps(out))
             OsStr::new(explicit_arg),
             OsStr::new(cwd_arg),
             OsStr::new(title_arg),
+            OsStr::new(&target_secs_arg),
+            OsStr::new(is_working_arg),
+            OsStr::new(pinned_id_arg),
         ],
         QUOTA_LOCAL_HELPER_TIMEOUT,
     ) else {
-        return fallback_ids();
+        return fallback();
     };
-    let Ok(ids) = serde_json::from_str::<Vec<String>>(stdout.trim()) else {
-        return fallback_ids();
+    let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) else {
+        return fallback();
     };
-    ids.into_iter()
-        .map(|s| s.trim().to_string())
+    let root_id = val
+        .get("root")
+        .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .collect()
+        .map(String::from);
+    let all_ids = val
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let context_ambiguous = val
+        .get("context_ambiguous")
+        .and_then(Value::as_bool)
+        .unwrap_or(root_id.is_none());
+    ResolvedAgySession {
+        root_id,
+        all_ids,
+        context_ambiguous,
+    }
+}
+
+#[cfg(test)]
+pub fn resolve_antigravity_session_ids(agy_root: &Path, hint: &AgySessionHint) -> HashSet<String> {
+    resolve_antigravity_session_with_root(agy_root, hint).all_ids
 }
 
 fn antigravity_window_metric(label: &str, steps: u64, tokens: u64) -> QuotaMetric {
@@ -1377,15 +2590,16 @@ fn antigravity_window_metric(label: &str, steps: u64, tokens: u64) -> QuotaMetri
     }
 }
 
-pub fn collect_antigravity_metrics_from_brain_dir_cached(
+pub fn collect_antigravity_metrics_and_context_from_brain_dir_cached(
     brain_dir: &Path,
     now_secs: u64,
     utc_offset_secs: i64,
+    root_id: Option<&str>,
     session_ids: &HashSet<String>,
     cache: &mut AgyFileCache,
-) -> Vec<QuotaMetric> {
+) -> (Vec<QuotaMetric>, Option<ContextUsage>) {
     if !brain_dir.is_dir() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
 
     let cut_5h = now_secs.saturating_sub(5 * 3_600);
@@ -1411,19 +2625,21 @@ pub fn collect_antigravity_metrics_from_brain_dir_cached(
     let mut toks_7d = 0u64;
     let mut steps_30d = 0u64;
     let mut toks_30d = 0u64;
+    let mut root_context_tokens: Option<u64> = None;
 
     if let Ok(entries) = fs::read_dir(brain_dir) {
         for entry in entries.flatten() {
             let conv_id = entry.file_name();
             let conv_id_str = conv_id.to_string_lossy();
             let is_session = session_ids.contains(conv_id_str.as_ref());
+            let is_root = root_id.is_some_and(|r| r == conv_id_str.as_ref());
             let log_path = entry.path().join(".system_generated/logs/transcript.jsonl");
             let Ok(meta) = fs::metadata(&log_path) else {
                 continue;
             };
             let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
             let file_len = meta.len();
-            if !is_session && min_mtime.is_some_and(|m| mtime < m) {
+            if !(is_session || is_root) && min_mtime.is_some_and(|m| mtime < m) {
                 continue;
             }
             let records = match cache.entries.get(&log_path) {
@@ -1443,7 +2659,17 @@ pub fn collect_antigravity_metrics_from_brain_dir_cached(
                 }
             };
 
-            for &(ts, toks) in records {
+            if is_root {
+                if let Some(ctx) = records
+                    .iter()
+                    .rev()
+                    .find_map(|&(_, _, c)| (c > 0).then_some(c))
+                {
+                    root_context_tokens = Some(ctx);
+                }
+            }
+
+            for &(ts, toks, _ctx) in records {
                 if is_session {
                     sess_steps += 1;
                     sess_toks = sess_toks.saturating_add(toks);
@@ -1476,32 +2702,61 @@ pub fn collect_antigravity_metrics_from_brain_dir_cached(
     out.push(antigravity_window_metric("今日", steps_day, toks_day));
     out.push(antigravity_window_metric("7d", steps_7d, toks_7d));
     out.push(antigravity_window_metric("30d", steps_30d, toks_30d));
-    out
+    let context = root_context_tokens.map(|tokens| ContextUsage {
+        tokens,
+        window: None,
+    });
+    (out, context)
 }
 
-fn collect_antigravity_metrics(
+#[cfg(test)]
+pub fn collect_antigravity_metrics_from_brain_dir_cached(
+    brain_dir: &Path,
+    now_secs: u64,
+    utc_offset_secs: i64,
+    session_ids: &HashSet<String>,
+    cache: &mut AgyFileCache,
+) -> Vec<QuotaMetric> {
+    collect_antigravity_metrics_and_context_from_brain_dir_cached(
+        brain_dir,
+        now_secs,
+        utc_offset_secs,
+        None,
+        session_ids,
+        cache,
+    )
+    .0
+}
+
+fn collect_antigravity_metrics_and_context(
     now_secs: u64,
     hint: Option<&AgySessionHint>,
     cache: &mut AgyFileCache,
-) -> Vec<QuotaMetric> {
+) -> (Vec<QuotaMetric>, Option<ContextUsage>, Option<String>) {
     let Some(home) = home_dir() else {
-        return Vec::new();
+        return (Vec::new(), None, None);
     };
     let agy_root = home.join(".gemini/antigravity-cli");
     let brain_dir = agy_root.join("brain");
     if !brain_dir.is_dir() {
-        return Vec::new();
+        return (Vec::new(), None, None);
     }
-    let session_ids = hint
-        .map(|h| resolve_antigravity_session_ids(&agy_root, h))
+    let resolved = hint
+        .map(|h| resolve_antigravity_session_with_root(&agy_root, h))
         .unwrap_or_default();
-    collect_antigravity_metrics_from_brain_dir_cached(
+    let context_root = (!resolved.context_ambiguous)
+        .then_some(resolved.root_id.as_deref())
+        .flatten();
+    let (metrics, context) = collect_antigravity_metrics_and_context_from_brain_dir_cached(
         &brain_dir,
         now_secs,
         local_utc_offset_secs(),
-        &session_ids,
+        context_root,
+        &resolved.all_ids,
         cache,
-    )
+    );
+    let resolved_sid = context_root.map(str::to_string);
+    (metrics, context, resolved_sid)
 }
 
 pub fn parse_freebuff_session_quota_json(text: &str, now_secs: u64) -> Option<Vec<QuotaMetric>> {
@@ -1900,6 +3155,9 @@ conn.commit()
             conversation_id: None,
             cwd: Some(proj_a.to_string_lossy().into_owned()),
             title: Some("✳ Old Session · agy".to_string()),
+            status_secs: None,
+            is_working: false,
+            ..Default::default()
         };
         let ids_title = resolve_antigravity_session_ids(&tmp_dir, &title_hint);
         assert_eq!(ids_title, HashSet::from(["conv_idle_a".to_string()]));
@@ -1909,6 +3167,9 @@ conn.commit()
             conversation_id: None,
             cwd: Some(proj_a.to_string_lossy().into_owned()),
             title: Some("agy".to_string()),
+            status_secs: None,
+            is_working: false,
+            ..Default::default()
         };
         let ids_cwd = resolve_antigravity_session_ids(&tmp_dir, &cwd_hint);
         assert_eq!(
@@ -1926,6 +3187,9 @@ conn.commit()
             conversation_id: None,
             cwd: Some(proj_a_sub.to_string_lossy().into_owned()),
             title: None,
+            status_secs: None,
+            is_working: false,
+            ..Default::default()
         };
         let ids_sub = resolve_antigravity_session_ids(&tmp_dir, &sub_hint);
         assert!(ids_sub.contains("conv_active_a"));
@@ -1935,6 +3199,9 @@ conn.commit()
             conversation_id: None,
             cwd: Some(unrelated.to_string_lossy().into_owned()),
             title: Some("zsh".to_string()),
+            status_secs: None,
+            is_working: false,
+            ..Default::default()
         };
         assert!(resolve_antigravity_session_ids(&tmp_dir, &none_hint).is_empty());
 
@@ -2294,24 +3561,38 @@ conn.commit()
                     if conv == "conv-a" {
                         let _ = agy_started_tx.send(());
                         let _ = unblock_agy_rx.recv_timeout(Duration::from_secs(3));
-                        QuotaFetchOutcome::Authoritative(vec![QuotaMetric::usage(
-                            "会话", "10M", None,
-                        )])
+                        QuotaFetchOutcome::Authoritative {
+                            metrics: vec![QuotaMetric::usage("会话", "10M", None)],
+                            context: Some(ContextUsage {
+                                tokens: 120_000,
+                                window: None,
+                            }),
+                            resolved_session_id: None,
+                        }
                     } else {
-                        QuotaFetchOutcome::Authoritative(vec![QuotaMetric::usage(
-                            "会话", "25M", None,
-                        )])
+                        QuotaFetchOutcome::Authoritative {
+                            metrics: vec![QuotaMetric::usage("会话", "25M", None)],
+                            context: None,
+                            resolved_session_id: None,
+                        }
                     }
                 }
                 AgentKind::Codex => {
                     let n = codex_calls_bg.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
-                        QuotaFetchOutcome::Authoritative(vec![QuotaMetric {
-                            window_label: "5h".to_string(),
-                            remaining_percent: 83.0,
-                            value_text: None,
-                            detail: None,
-                        }])
+                        QuotaFetchOutcome::Authoritative {
+                            metrics: vec![QuotaMetric {
+                                window_label: "5h".to_string(),
+                                remaining_percent: 83.0,
+                                value_text: None,
+                                detail: None,
+                            }],
+                            context: Some(ContextUsage {
+                                tokens: 22_000,
+                                window: Some(475_000),
+                            }),
+                            resolved_session_id: None,
+                        }
                     } else {
                         QuotaFetchOutcome::TransientError
                     }
@@ -2319,18 +3600,30 @@ conn.commit()
                 AgentKind::Freebuff => {
                     let n = fb_calls_bg.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
-                        QuotaFetchOutcome::Authoritative(vec![QuotaMetric {
-                            window_label: "会话".to_string(),
-                            remaining_percent: 75.0,
-                            value_text: None,
-                            detail: None,
-                        }])
+                        QuotaFetchOutcome::Authoritative {
+                            metrics: vec![QuotaMetric {
+                                window_label: "会话".to_string(),
+                                remaining_percent: 75.0,
+                                value_text: None,
+                                detail: None,
+                            }],
+                            context: None,
+                            resolved_session_id: None,
+                        }
                     } else {
                         // Session expired -> authoritative empty result must clear cached metrics
-                        QuotaFetchOutcome::Authoritative(Vec::new())
+                        QuotaFetchOutcome::Authoritative {
+                            metrics: Vec::new(),
+                            context: None,
+                            resolved_session_id: None,
+                        }
                     }
                 }
-                _ => QuotaFetchOutcome::Authoritative(Vec::new()),
+                _ => QuotaFetchOutcome::Authoritative {
+                    metrics: Vec::new(),
+                    context: None,
+                    resolved_session_id: None,
+                },
             },
             move || {
                 let _ = done_tx.send(());
@@ -2356,6 +3649,25 @@ conn.commit()
         let populated_agy = tracker.focused_quota(&world_agy).unwrap();
         assert_eq!(populated_agy.metrics.len(), 1);
         assert_eq!(populated_agy.metrics[0].value_text.as_deref(), Some("10M"));
+        assert_eq!(
+            populated_agy.context,
+            Some(ContextUsage {
+                tokens: 120_000,
+                window: None
+            })
+        );
+
+        // invalidate_terminal clears stale context immediately while retaining metrics and triggering refresh
+        tracker.invalidate_terminal("t_codex");
+        let invalidated_codex = tracker.focused_quota(&world_codex).unwrap();
+        assert_eq!(invalidated_codex.metrics.len(), 1);
+        assert_eq!(invalidated_codex.metrics[0].remaining_percent, 83.0);
+        assert_eq!(invalidated_codex.context, None);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(codex_calls.load(Ordering::SeqCst), 2);
+        let retained_codex = tracker.focused_quota(&world_codex).unwrap();
+        assert_eq!(retained_codex.metrics.len(), 1);
+        assert_eq!(retained_codex.metrics[0].remaining_percent, 83.0);
 
         // Second Antigravity pane caches independently by terminal address
         let _ = tracker.focused_quota(&world_agy_b);
@@ -2373,24 +3685,6 @@ conn.commit()
             Some("10M")
         );
 
-        let populated_codex = tracker.focused_quota(&world_codex).unwrap();
-        assert_eq!(populated_codex.metrics.len(), 1);
-        assert_eq!(populated_codex.metrics[0].remaining_percent, 83.0);
-
-        // TransientError on Codex retains 83%
-        {
-            let mut guard = tracker.state.lock().unwrap();
-            if let Some(entry) = guard.cache.get_mut(&(AgentKind::Codex, None)) {
-                entry.ttl = Duration::ZERO;
-            }
-        }
-        let _ = tracker.focused_quota(&world_codex);
-        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(codex_calls.load(Ordering::SeqCst), 2);
-        let retained_codex = tracker.focused_quota(&world_codex).unwrap();
-        assert_eq!(retained_codex.metrics.len(), 1);
-        assert_eq!(retained_codex.metrics[0].remaining_percent, 83.0);
-
         // Authoritative empty on Freebuff (expired session) clears cached metrics immediately
         let _ = tracker.focused_quota(&world_freebuff);
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -2400,7 +3694,10 @@ conn.commit()
         );
         {
             let mut guard = tracker.state.lock().unwrap();
-            if let Some(entry) = guard.cache.get_mut(&(AgentKind::Freebuff, None)) {
+            if let Some(entry) = guard
+                .cache
+                .get_mut(&(AgentKind::Freebuff, Some("t_fb".to_string())))
+            {
                 entry.ttl = Duration::ZERO;
             }
         }
@@ -2423,5 +3720,1702 @@ conn.commit()
         assert_eq!(render_eink_progress_bar(100.0, 8), "████████");
         assert_eq!(render_eink_progress_bar(140.0, 4), "████");
         assert_eq!(render_eink_progress_bar(-10.0, 4), "────");
+    }
+
+    #[test]
+    fn collects_local_context_usage_for_antigravity_codex_and_claude_strictly_by_cwd_and_root() {
+        use std::io::Write;
+
+        let now_secs = now_unix_secs().max(40 * 86_400);
+        let tmp_dir = std::env::temp_dir().join(format!("hct_test_ctx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let proj_a = tmp_dir.join("proj_a");
+        let proj_b = tmp_dir.join("proj_b");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+
+        // 1. Antigravity: root context = input + cache_read, ignoring subagent & using status_secs tie-break
+        let agy_root = tmp_dir.join("agy_root");
+        let agy_brain = agy_root.join("brain");
+        fs::create_dir_all(agy_brain.join("conv_near/.system_generated/logs")).unwrap();
+        fs::create_dir_all(agy_brain.join("conv_far/.system_generated/logs")).unwrap();
+        fs::create_dir_all(agy_brain.join("conv_sub/.system_generated/logs")).unwrap();
+        fs::write(
+            agy_brain.join("conv_near/.system_generated/logs/transcript.jsonl"),
+            format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{},\"input_tokens\":2800,\"output_tokens\":500,\"cache_read_tokens\":145200}}\n",
+                now_secs - 30
+            ),
+        )
+        .unwrap();
+        fs::write(
+            agy_brain.join("conv_sub/.system_generated/logs/transcript.jsonl"),
+            format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{},\"input_tokens\":1000,\"output_tokens\":100,\"cache_read_tokens\":999999}}\n",
+                now_secs - 20
+            ),
+        )
+        .unwrap();
+        fs::write(
+            agy_brain.join("conv_far/.system_generated/logs/transcript.jsonl"),
+            format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{},\"input_tokens\":500,\"output_tokens\":50,\"cache_read_tokens\":500}}\n",
+                now_secs - 7200
+            ),
+        )
+        .unwrap();
+        let agy_db = agy_root.join("conversation_summaries.db");
+        let py_agy = r#"
+import datetime, json, sqlite3, sys
+db_path, proj_a, near_ts, far_ts = sys.argv[1:5]
+conn = sqlite3.connect(db_path)
+conn.execute(
+    "CREATE TABLE conversation_summaries ("
+    "conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, "
+    "parent_conversation_id TEXT, not_fully_idle INTEGER, last_modified_time TEXT)"
+)
+uri_a = json.dumps(["file://" + proj_a])
+fmt = lambda sec: datetime.datetime.fromtimestamp(int(sec), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+rows = [
+    ("conv_far", "Old Tab", uri_a, "", 1, fmt(far_ts)),
+    ("conv_near", "Current Tab", uri_a, "", 0, fmt(near_ts)),
+    ("conv_sub", "", uri_a, "conv_near", 0, fmt(near_ts)),
+]
+conn.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?)", rows)
+conn.commit()
+"#;
+        let near_s = (now_secs - 30).to_string();
+        let far_s = (now_secs - 7200).to_string();
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_agy),
+                agy_db.as_os_str(),
+                proj_a.as_os_str(),
+                OsStr::new(&near_s),
+                OsStr::new(&far_s),
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+
+        let resolved = resolve_antigravity_session_with_root(
+            &agy_root,
+            &AgySessionHint {
+                conversation_id: None,
+                cwd: Some(proj_a.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: Some(now_secs - 25),
+                is_working: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(resolved.root_id.as_deref(), Some("conv_near"));
+        let mut agy_cache = AgyFileCache::default();
+        let (_metrics, agy_ctx) = collect_antigravity_metrics_and_context_from_brain_dir_cached(
+            &agy_brain,
+            now_secs,
+            0,
+            resolved.root_id.as_deref(),
+            &resolved.all_ids,
+            &mut agy_cache,
+        );
+        assert_eq!(
+            agy_ctx,
+            Some(ContextUsage {
+                tokens: 148_000,
+                window: None
+            })
+        );
+
+        // 2. Codex: matches cwd strictly & uses last_token_usage.input_tokens (without adding cached_input_tokens)
+        let codex_dir = tmp_dir.join("codex_sessions");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let mut cf_a = File::create(codex_dir.join("sess_a.jsonl")).unwrap();
+        writeln!(
+            cf_a,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{:?},\"context_window\":400000}}}}",
+            proj_a.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            cf_a,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":475000,\"last_token_usage\":{{\"input_tokens\":22431,\"cached_input_tokens\":13696,\"output_tokens\":13}}}}}}}}",
+            now_secs - 20
+        )
+        .unwrap();
+        let mut cf_b = File::create(codex_dir.join("sess_b.jsonl")).unwrap();
+        writeln!(
+            cf_b,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{:?}}}}}",
+            proj_b.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            cf_b,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":200000,\"last_token_usage\":{{\"input_tokens\":99000}}}}}}}}",
+            now_secs - 5
+        )
+        .unwrap();
+        assert_eq!(
+            collect_codex_context_from_sessions_dir(
+                &codex_dir,
+                &proj_a.to_string_lossy(),
+                Some(now_secs - 20),
+                now_secs,
+            ),
+            Some(ContextUsage {
+                tokens: 22_431,
+                window: Some(475_000),
+            })
+        );
+        assert_eq!(
+            collect_codex_context_from_sessions_dir(
+                &codex_dir,
+                tmp_dir.join("unmatched").to_string_lossy().as_ref(),
+                None,
+                now_secs,
+            ),
+            None
+        );
+
+        // 3. Claude Code: matches cwd strictly & sums input + cache_creation + cache_read tokens
+        let claude_dir = tmp_dir.join("claude_projects");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("claude_a.jsonl"),
+            format!(
+                "{{\"cwd\":{:?},\"timestamp\":{},\"message\":{{\"usage\":{{\"input_tokens\":1200,\"cache_creation_input_tokens\":800,\"cache_read_input_tokens\":152000,\"output_tokens\":400}}}}}}\n",
+                proj_a.to_string_lossy(),
+                now_secs - 10
+            ),
+        )
+        .unwrap();
+        fs::write(
+            claude_dir.join("claude_b.jsonl"),
+            format!(
+                "{{\"cwd\":{:?},\"timestamp\":{},\"message\":{{\"usage\":{{\"input_tokens\":500000,\"output_tokens\":50}}}}}}\n",
+                proj_b.to_string_lossy(),
+                now_secs - 2
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            collect_claude_context_from_dir(
+                &claude_dir,
+                &proj_a.to_string_lossy(),
+                Some(now_secs - 10),
+                now_secs,
+            ),
+            Some(ContextUsage {
+                tokens: 154_000,
+                window: None,
+            })
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn working_terminal_omits_status_secs_and_keeps_active_antigravity_conversation() {
+        let now_secs = now_unix_secs().max(40 * 86_400);
+        let working_started_secs = now_secs - 7_200;
+        let idle_ended_secs = working_started_secs - 10;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hct_test_working_status_secs_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let proj = tmp_dir.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        let mk_info = |status: &str, turn: u64, status_ms: u64| TerminalInfo {
+            address: "t_agy".to_string(),
+            cwd: proj.to_string_lossy().into_owned(),
+            status_app: Some("antigravity".to_string()),
+            status_word: Some(status.to_string()),
+            status_ms: Some(status_ms),
+            turn,
+            ..Default::default()
+        };
+
+        // 1. status_secs is omitted while working, blocked, or turn == 0; populated when settled with turn > 0.
+        assert_eq!(
+            extract_agy_session_hint(&mk_info("working", 5, working_started_secs * 1000))
+                .status_secs,
+            None
+        );
+        assert_eq!(
+            extract_agy_session_hint(&mk_info("blocked", 5, working_started_secs * 1000))
+                .status_secs,
+            None
+        );
+        assert_eq!(
+            extract_agy_session_hint(&mk_info("done", 0, idle_ended_secs * 1000)).status_secs,
+            None
+        );
+        assert_eq!(
+            extract_agy_session_hint(&mk_info("done", 3, idle_ended_secs * 1000)).status_secs,
+            Some(idle_ended_secs)
+        );
+
+        // 2. Database scenario from Codex finding: working conv has active=1 and latest event 2h after
+        //    working_started_secs, while older idle conv ended 10s before working_started_secs.
+        let agy_root = tmp_dir.join("agy_root");
+        let agy_brain = agy_root.join("brain");
+        fs::create_dir_all(agy_brain.join("conv_working/.system_generated/logs")).unwrap();
+        fs::create_dir_all(agy_brain.join("conv_idle/.system_generated/logs")).unwrap();
+        fs::write(
+            agy_brain.join("conv_working/.system_generated/logs/transcript.jsonl"),
+            format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{},\"input_tokens\":5000,\"output_tokens\":200,\"cache_read_tokens\":100000}}\n",
+                now_secs
+            ),
+        )
+        .unwrap();
+        fs::write(
+            agy_brain.join("conv_idle/.system_generated/logs/transcript.jsonl"),
+            format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":{},\"input_tokens\":1000,\"output_tokens\":100,\"cache_read_tokens\":20000}}\n",
+                idle_ended_secs
+            ),
+        )
+        .unwrap();
+
+        let agy_db = agy_root.join("conversation_summaries.db");
+        let py_agy = r#"
+import datetime, json, sqlite3, sys
+db_path, proj, work_ts, idle_ts = sys.argv[1:5]
+conn = sqlite3.connect(db_path)
+conn.execute(
+    "CREATE TABLE conversation_summaries ("
+    "conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, "
+    "parent_conversation_id TEXT, not_fully_idle INTEGER, last_modified_time TEXT)"
+)
+uri = json.dumps(["file://" + proj])
+fmt = lambda sec: datetime.datetime.fromtimestamp(int(sec), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+rows = [
+    ("conv_idle", "Old Session", uri, "", 0, fmt(idle_ts)),
+    ("conv_working", "Active Session", uri, "", 1, fmt(work_ts)),
+]
+conn.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?)", rows)
+conn.commit()
+"#;
+        let work_s = now_secs.to_string();
+        let idle_s = idle_ended_secs.to_string();
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_agy),
+                agy_db.as_os_str(),
+                proj.as_os_str(),
+                OsStr::new(&work_s),
+                OsStr::new(&idle_s),
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+
+        // While working, resolver preserves the active conversation rather than matching idle_ended_secs.
+        let working_hint =
+            extract_agy_session_hint(&mk_info("working", 5, working_started_secs * 1000));
+        let resolved_working = resolve_antigravity_session_with_root(&agy_root, &working_hint);
+        assert_eq!(resolved_working.root_id.as_deref(), Some("conv_working"));
+
+        // Once settled at `idle_ended_secs`, completion-time tiebreaker picks `conv_idle`.
+        let settled_hint = extract_agy_session_hint(&mk_info("done", 3, idle_ended_secs * 1000));
+        let resolved_settled = resolve_antigravity_session_with_root(&agy_root, &settled_hint);
+        assert_eq!(resolved_settled.root_id.as_deref(), Some("conv_idle"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn excludes_subagent_and_sidechain_transcripts_from_claude_and_codex_context() {
+        use std::io::Write;
+
+        let now_secs = now_unix_secs().max(40 * 86_400);
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hct_test_subagent_filter_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let proj = tmp_dir.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        // 1. Claude: parent transcript vs 3 newer subagent/sidechain transcripts in the same cwd
+        let claude_dir = tmp_dir.join("claude_projects/proj_slug");
+        fs::create_dir_all(claude_dir.join("parent-uuid/subagents")).unwrap();
+        fs::write(
+            claude_dir.join("parent-uuid.jsonl"),
+            format!(
+                "{{\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":false,\"message\":{{\"usage\":{{\"input_tokens\":4000,\"cache_read_input_tokens\":150000}}}}}}\n",
+                proj.to_string_lossy(),
+                now_secs - 20
+            ),
+        )
+        .unwrap();
+        // Flat agent-*.jsonl subagent
+        fs::write(
+            claude_dir.join("agent-sub1.jsonl"),
+            format!(
+                "{{\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":true,\"agentId\":\"sub1\",\"message\":{{\"usage\":{{\"input_tokens\":2000,\"cache_read_input_tokens\":10000}}}}}}\n",
+                proj.to_string_lossy(),
+                now_secs - 2
+            ),
+        )
+        .unwrap();
+        // Nested subagents/ directory file (even if isSidechain flag is omitted)
+        fs::write(
+            claude_dir.join("parent-uuid/subagents/agent-sub2.jsonl"),
+            format!(
+                "{{\"cwd\":{:?},\"timestamp\":{},\"message\":{{\"usage\":{{\"input_tokens\":8000}}}}}}\n",
+                proj.to_string_lossy(),
+                now_secs - 1
+            ),
+        )
+        .unwrap();
+        // Non-`agent-` filename marked with `isSidechain: true`
+        fs::write(
+            claude_dir.join("sidechain.jsonl"),
+            format!(
+                "{{\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":true,\"message\":{{\"usage\":{{\"input_tokens\":9000}}}}}}\n",
+                proj.to_string_lossy(),
+                now_secs
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            collect_claude_context_from_dir(
+                tmp_dir.join("claude_projects").as_path(),
+                &proj.to_string_lossy(),
+                None,
+                now_secs,
+            ),
+            None
+        );
+        assert_eq!(
+            collect_claude_context_from_dir(
+                tmp_dir.join("claude_projects").as_path(),
+                &proj.to_string_lossy(),
+                Some(now_secs - 20),
+                now_secs,
+            ),
+            Some(ContextUsage {
+                tokens: 154_000,
+                window: None,
+            })
+        );
+
+        // 2. Codex: parent session vs newer subagent thread_spawn session in same cwd
+        let codex_dir = tmp_dir.join("codex_sessions");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let mut f_main = File::create(codex_dir.join("main.jsonl")).unwrap();
+        writeln!(
+            f_main,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{:?},\"source\":\"cli\"}}}}",
+            proj.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            f_main,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":475000,\"last_token_usage\":{{\"input_tokens\":22431}}}}}}}}",
+            now_secs - 20
+        )
+        .unwrap();
+
+        let mut f_sub = File::create(codex_dir.join("sub.jsonl")).unwrap();
+        writeln!(
+            f_sub,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{:?},\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"depth\":1,\"parent_thread_id\":\"p1\"}}}}}}}}}}",
+            proj.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            f_sub,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":475000,\"last_token_usage\":{{\"input_tokens\":9000}}}}}}}}",
+            now_secs - 1
+        )
+        .unwrap();
+
+        assert_eq!(
+            collect_codex_context_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                now_secs,
+            ),
+            None
+        );
+        assert_eq!(
+            collect_codex_context_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                Some(now_secs - 20),
+                now_secs,
+            ),
+            Some(ContextUsage {
+                tokens: 22_431,
+                window: Some(475_000),
+            })
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn disambiguates_same_cwd_sessions_via_explicit_id_pinning_and_fails_closed_when_ambiguous() {
+        use crate::model::{SharedSpace, SharedTab};
+        use std::io::Write;
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let now_secs = now_unix_secs().max(40 * 86_400);
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hct_test_session_disambig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let proj = tmp_dir.join("proj");
+        let proj_other = tmp_dir.join("proj_other");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&proj_other).unwrap();
+
+        // 1. Argv session-ID extraction across Antigravity, Claude, Codex, and OpenCode
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Antigravity,
+                &["agy".into(), "--conversation=agy-1".into()],
+            )
+            .as_deref(),
+            Some("agy-1")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Claude,
+                &["claude".into(), "--resume".into(), "claude-u1".into()],
+            )
+            .as_deref(),
+            Some("claude-u1")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Claude,
+                &["claude".into(), "-r=claude-u2".into()],
+            )
+            .as_deref(),
+            Some("claude-u2")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Claude,
+                &["claude".into(), "--session-id".into(), "claude-u3".into()],
+            )
+            .as_deref(),
+            Some("claude-u3")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Claude,
+                &[
+                    "claude".into(),
+                    "--resume".into(),
+                    "--model".into(),
+                    "sonnet".into()
+                ],
+            ),
+            None
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Codex,
+                &["codex".into(), "resume".into(), "codex-u1".into()],
+            )
+            .as_deref(),
+            Some("codex-u1")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Codex,
+                &[
+                    "node".into(),
+                    "/usr/local/bin/codex".into(),
+                    "resume".into(),
+                    "codex-u2".into(),
+                ],
+            )
+            .as_deref(),
+            Some("codex-u2")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Codex,
+                &["codex".into(), "--session=codex-u3".into()],
+            )
+            .as_deref(),
+            Some("codex-u3")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::Codex,
+                &["codex".into(), "resume".into(), "--last".into()],
+            ),
+            None
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::OpenCode,
+                &["opencode".into(), "--session".into(), "ses_oc1".into()],
+            )
+            .as_deref(),
+            Some("ses_oc1")
+        );
+        assert_eq!(
+            extract_session_id_from_argv(
+                AgentKind::OpenCode,
+                &["opencode".into(), "-s=ses_oc2".into()],
+            )
+            .as_deref(),
+            Some("ses_oc2")
+        );
+
+        // 2. Codex: 2 parent sessions in same cwd within 30s -> ambiguous fail-closed; explicit ID wins
+        let codex_dir = tmp_dir.join("codex_sessions");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let mut cf1 = File::create(codex_dir.join("c1.jsonl")).unwrap();
+        writeln!(
+            cf1,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"codex-s1\",\"cwd\":{:?},\"source\":\"cli\"}}}}",
+            proj.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            cf1,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":400000,\"last_token_usage\":{{\"input_tokens\":18000}}}}}}}}",
+            now_secs - 50
+        )
+        .unwrap();
+        let mut cf2 = File::create(codex_dir.join("c2.jsonl")).unwrap();
+        writeln!(
+            cf2,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"codex-s2\",\"cwd\":{:?},\"source\":\"cli\"}}}}",
+            proj.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            cf2,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":400000,\"last_token_usage\":{{\"input_tokens\":95000}}}}}}}}",
+            now_secs - 35
+        )
+        .unwrap();
+        let mut cf3 = File::create(codex_dir.join("c3.jsonl")).unwrap();
+        writeln!(
+            cf3,
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"codex-s3\",\"cwd\":{:?},\"source\":\"cli\"}}}}",
+            proj.to_string_lossy()
+        )
+        .unwrap();
+        writeln!(
+            cf3,
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":400000,\"last_token_usage\":{{\"input_tokens\":44000}}}}}}}}",
+            now_secs - 200
+        )
+        .unwrap();
+
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                None,
+                None,
+                None,
+                now_secs,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                None,
+                Some(now_secs - 42),
+                None,
+                now_secs,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                Some("codex-s1"),
+                None,
+                None,
+                None,
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 18_000,
+                    window: Some(400_000),
+                }),
+                Some("codex-s1".to_string()),
+            )
+        );
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                None,
+                Some(now_secs - 200),
+                None,
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 44_000,
+                    window: Some(400_000),
+                }),
+                Some("codex-s3".to_string()),
+            )
+        );
+
+        // 3. Claude: 2 parent sessions in same cwd within 30s -> fail closed; explicit ID wins
+        let claude_dir = tmp_dir.join("claude_projects/proj");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("claude-s1.jsonl"),
+            format!(
+                "{{\"sessionId\":\"claude-s1\",\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":false,\"message\":{{\"usage\":{{\"input_tokens\":40000}}}}}}\n",
+                proj.to_string_lossy(),
+                now_secs - 60
+            ),
+        )
+        .unwrap();
+        fs::write(
+            claude_dir.join("claude-s2.jsonl"),
+            format!(
+                "{{\"sessionId\":\"claude-s2\",\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":false,\"message\":{{\"usage\":{{\"input_tokens\":120000}}}}}}\n",
+                proj.to_string_lossy(),
+                now_secs - 45
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            collect_claude_context_and_session_from_dir(
+                tmp_dir.join("claude_projects").as_path(),
+                &proj.to_string_lossy(),
+                None,
+                None,
+                Some(now_secs - 52),
+                None,
+                now_secs,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            collect_claude_context_and_session_from_dir(
+                tmp_dir.join("claude_projects").as_path(),
+                &proj.to_string_lossy(),
+                Some("claude-s1"),
+                None,
+                None,
+                None,
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 40_000,
+                    window: None,
+                }),
+                Some("claude-s1".to_string()),
+            )
+        );
+
+        // 4. OpenCode: SQLite disambiguation + subagent exclusion + fail-closed working/ambiguous
+        let oc_db = tmp_dir.join("opencode.db");
+        let py_oc = r#"
+import json, sqlite3, sys
+db_path, proj, now_s = sys.argv[1:4]
+now_s = int(now_s)
+conn = sqlite3.connect(db_path)
+conn.execute(
+    "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, time_updated INTEGER, time_created INTEGER)"
+)
+conn.execute(
+    "CREATE TABLE session_message (session_id TEXT, type TEXT, time_created INTEGER, data TEXT)"
+)
+conn.executemany(
+    "INSERT INTO session VALUES (?,?,?,?,?)",
+    [
+        ("oc_1", proj, None, (now_s - 50) * 1000, (now_s - 500) * 1000),
+        ("oc_2", proj, None, (now_s - 35) * 1000, (now_s - 400) * 1000),
+        ("oc_3", proj, None, (now_s - 180) * 1000, (now_s - 600) * 1000),
+        ("oc_sub", proj, "oc_1", (now_s - 2) * 1000, (now_s - 5) * 1000),
+    ],
+)
+conn.executemany(
+    "INSERT INTO session_message VALUES (?,?,?,?)",
+    [
+        ("oc_1", "assistant", (now_s - 50) * 1000, json.dumps({"tokens": {"input": 11000, "output": 50}})),
+        ("oc_2", "assistant", (now_s - 35) * 1000, json.dumps({"tokens": {"input": 77000, "output": 50}})),
+        ("oc_3", "assistant", (now_s - 180) * 1000, json.dumps({"tokens": {"input": 33000, "output": 50}})),
+        ("oc_sub", "assistant", (now_s - 2) * 1000, json.dumps({"tokens": {"input": 5000, "output": 10}})),
+    ],
+)
+conn.commit()
+"#;
+        let now_s_str = now_secs.to_string();
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_oc),
+                oc_db.as_os_str(),
+                proj.as_os_str(),
+                OsStr::new(&now_s_str),
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+
+        let cfg = QuotaFileConfig::default();
+        let oc_working = collect_opencode_metrics_from_db(
+            &oc_db,
+            now_secs,
+            &cfg,
+            Some(&AgySessionHint {
+                conversation_id: None,
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: None,
+                is_working: true,
+                ..Default::default()
+            }),
+        );
+        assert!(matches!(
+            oc_working,
+            QuotaFetchOutcome::Authoritative {
+                context: None,
+                resolved_session_id: None,
+                ..
+            }
+        ));
+        let oc_ambiguous = collect_opencode_metrics_from_db(
+            &oc_db,
+            now_secs,
+            &cfg,
+            Some(&AgySessionHint {
+                conversation_id: None,
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: Some(now_secs - 42),
+                is_working: false,
+                ..Default::default()
+            }),
+        );
+        assert!(matches!(
+            oc_ambiguous,
+            QuotaFetchOutcome::Authoritative {
+                context: None,
+                resolved_session_id: None,
+                ..
+            }
+        ));
+        let oc_settled = collect_opencode_metrics_from_db(
+            &oc_db,
+            now_secs,
+            &cfg,
+            Some(&AgySessionHint {
+                conversation_id: None,
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: Some(now_secs - 180),
+                is_working: false,
+                ..Default::default()
+            }),
+        );
+        assert!(matches!(
+            oc_settled,
+            QuotaFetchOutcome::Authoritative {
+                context: Some(ContextUsage {
+                    tokens: 33_000,
+                    window: None
+                }),
+                resolved_session_id: Some(ref sid),
+                ..
+            } if sid == "oc_3"
+        ));
+        let oc_explicit = collect_opencode_metrics_from_db(
+            &oc_db,
+            now_secs,
+            &cfg,
+            Some(&AgySessionHint {
+                conversation_id: Some("oc_1".to_string()),
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: None,
+                is_working: true,
+                ..Default::default()
+            }),
+        );
+        assert!(matches!(
+            oc_explicit,
+            QuotaFetchOutcome::Authoritative {
+                context: Some(ContextUsage {
+                    tokens: 11_000,
+                    window: None
+                }),
+                resolved_session_id: Some(ref sid),
+                ..
+            } if sid == "oc_1"
+        ));
+
+        // 5. Antigravity: 2 concurrent active parent conversations in same cwd -> context_ambiguous
+        let agy_root = tmp_dir.join("agy_root");
+        fs::create_dir_all(&agy_root).unwrap();
+        let agy_db = agy_root.join("conversation_summaries.db");
+        let py_agy = r#"
+import json, sqlite3, sys
+db_path, proj = sys.argv[1:3]
+conn = sqlite3.connect(db_path)
+conn.execute(
+    "CREATE TABLE conversation_summaries ("
+    "conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, "
+    "parent_conversation_id TEXT, not_fully_idle INTEGER, last_modified_time TEXT)"
+)
+uri = json.dumps(["file://" + proj])
+rows = [
+    ("conv_a1", "Task One", uri, "", 1, "2026-12-01T10:00:00Z"),
+    ("conv_a2", "Task Two", uri, "", 1, "2026-12-01T10:00:05Z"),
+]
+conn.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?)", rows)
+conn.commit()
+"#;
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_agy),
+                agy_db.as_os_str(),
+                proj.as_os_str(),
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+
+        let agy_ambig = resolve_antigravity_session_with_root(
+            &agy_root,
+            &AgySessionHint {
+                conversation_id: None,
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: None,
+                is_working: true,
+                ..Default::default()
+            },
+        );
+        assert!(agy_ambig.context_ambiguous);
+
+        let agy_explicit = resolve_antigravity_session_with_root(
+            &agy_root,
+            &AgySessionHint {
+                conversation_id: Some("conv_a1".to_string()),
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                title: None,
+                status_secs: None,
+                is_working: true,
+                ..Default::default()
+            },
+        );
+        assert!(!agy_explicit.context_ambiguous);
+        assert_eq!(agy_explicit.root_id.as_deref(), Some("conv_a1"));
+
+        // 6. UsageTracker pinning across turns & reset on cwd/turn decrease
+        let observed_hints: Arc<Mutex<Vec<AgySessionHint>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_hints_bg = Arc::clone(&observed_hints);
+        let (done_tx, done_rx) = mpsc::channel();
+        let tracker = UsageTracker::new_with_collector(
+            move |_, hint, _, _| {
+                if let Some(h) = hint {
+                    observed_hints_bg.lock().unwrap().push(h.clone());
+                }
+                QuotaFetchOutcome::Authoritative {
+                    metrics: vec![QuotaMetric {
+                        window_label: "5h".to_string(),
+                        remaining_percent: 80.0,
+                        value_text: None,
+                        detail: None,
+                    }],
+                    context: Some(ContextUsage {
+                        tokens: 50_000,
+                        window: Some(400_000),
+                    }),
+                    resolved_session_id: Some("pinned-s1".to_string()),
+                }
+            },
+            move || {
+                let _ = done_tx.send(());
+            },
+        );
+
+        let mut world = World::default();
+        world.terminals.insert(
+            "t_pin".to_string(),
+            TerminalInfo {
+                address: "t_pin".to_string(),
+                title: "codex".to_string(),
+                cwd: proj.to_string_lossy().into_owned(),
+                fg_name: Some("codex".to_string()),
+                status_app: Some("codex".to_string()),
+                status_word: Some("done".to_string()),
+                status_ms: Some((now_secs - 10) * 1000),
+                turn: 2,
+                ..Default::default()
+            },
+        );
+        world.doc.spaces.push(SharedSpace {
+            id: "s1".to_string(),
+            name: "Main".to_string(),
+            folder: String::new(),
+            tabs: vec![SharedTab {
+                id: "tab1".to_string(),
+                name: "codex".to_string(),
+                root: serde_json::json!({
+                    "type": "block",
+                    "content": { "terminal": "t_pin" }
+                }),
+                rest: Default::default(),
+            }],
+            rest: Default::default(),
+        });
+        world.active_space_idx = 0;
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab1".to_string());
+        world
+            .active_term_by_tab
+            .insert("tab1".to_string(), "t_pin".to_string());
+
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed_hints.lock().unwrap()[0].conversation_id, None);
+        assert_eq!(observed_hints.lock().unwrap()[0].pinned_session_id, None);
+
+        // Next turn working: inferred pin populates pinned_session_id (leaving explicit conversation_id None)
+        tracker.invalidate_terminal("t_pin");
+        {
+            let term = world.terminals.get_mut("t_pin").unwrap();
+            term.status_word = Some("working".to_string());
+            term.status_ms = Some((now_secs - 5) * 1000);
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed_hints.lock().unwrap()[1].conversation_id, None);
+        assert_eq!(
+            observed_hints.lock().unwrap()[1]
+                .pinned_session_id
+                .as_deref(),
+            Some("pinned-s1")
+        );
+        assert!(observed_hints.lock().unwrap()[1].is_working);
+
+        // Turn reset (< last_turn): pin drops & cached context clears
+        {
+            let term = world.terminals.get_mut("t_pin").unwrap();
+            term.turn = 0;
+        }
+        let after_reset = tracker.focused_quota(&world).unwrap();
+        assert_eq!(after_reset.context, None);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed_hints.lock().unwrap()[2].conversation_id, None);
+        assert_eq!(observed_hints.lock().unwrap()[2].pinned_session_id, None);
+
+        // Settled Turn 1 pins before working Turn 2, then cwd change drops pin synchronously
+        {
+            let term = world.terminals.get_mut("t_pin").unwrap();
+            term.status_word = Some("done".to_string());
+            term.turn = 1;
+        }
+        tracker.invalidate_terminal("t_pin");
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        {
+            let term = world.terminals.get_mut("t_pin").unwrap();
+            term.status_word = Some("working".to_string());
+            term.cwd = proj_other.to_string_lossy().into_owned();
+        }
+        let after_cwd = tracker.focused_quota(&world).unwrap();
+        assert_eq!(after_cwd.context, None);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed_hints.lock().unwrap()[4].conversation_id, None);
+        assert_eq!(observed_hints.lock().unwrap()[4].pinned_session_id, None);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn revalidates_inferred_pins_on_settled_turns_and_clears_on_lifecycle_changes() {
+        use crate::model::{SharedSpace, SharedTab};
+        use std::collections::VecDeque;
+        use std::io::Write;
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let now_secs = now_unix_secs().max(40 * 86_400);
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hct_test_pin_revalidation_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let proj = tmp_dir.join("proj");
+        let proj_noise = tmp_dir.join("proj_noise");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&proj_noise).unwrap();
+
+        // 1. UsageTracker settled revalidation + plain-shell / unfocused lifecycle invalidation
+        let observed: Arc<Mutex<Vec<AgySessionHint>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_bg = Arc::clone(&observed);
+        let scripted_sids: Arc<Mutex<VecDeque<Option<String>>>> =
+            Arc::new(Mutex::new(VecDeque::from([
+                Some("sess-1".to_string()), // settled turn 2 -> pin sess-1
+                Some("sess-1".to_string()), // working turn 3 -> confirm sess-1
+                Some("sess-2".to_string()), // settled turn 3 -> revalidate & switch pin to sess-2
+                Some("sess-2".to_string()), // working turn 4 -> confirm sess-2
+                None,                       // settled turn 4 (ambiguous) -> clear pin
+                None,                       // working turn 5 -> pin remains None
+                Some("sess-3".to_string()), // settled turn 5 -> pin sess-3
+            ])));
+        let scripted_bg = Arc::clone(&scripted_sids);
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let tracker = UsageTracker::new_with_collector(
+            move |kind, hint, _, _| {
+                if let Some(h) = hint {
+                    observed_bg.lock().unwrap().push(h.clone());
+                }
+                let sid = scripted_bg
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Some("fallback-sid".to_string()));
+                let tokens = if sid.is_some() { 50_000 } else { 0 };
+                QuotaFetchOutcome::Authoritative {
+                    metrics: vec![QuotaMetric {
+                        window_label: if kind == AgentKind::Claude {
+                            "5h".to_string()
+                        } else {
+                            "7d".to_string()
+                        },
+                        remaining_percent: 80.0,
+                        value_text: None,
+                        detail: None,
+                    }],
+                    context: (tokens > 0).then_some(ContextUsage {
+                        tokens,
+                        window: None,
+                    }),
+                    resolved_session_id: sid,
+                }
+            },
+            move || {
+                let _ = done_tx.send(());
+            },
+        );
+
+        let mut world = World::default();
+        world.terminals.insert(
+            "t_main".to_string(),
+            TerminalInfo {
+                address: "t_main".to_string(),
+                title: "codex".to_string(),
+                cwd: proj.to_string_lossy().into_owned(),
+                fg_name: Some("codex".to_string()),
+                fg_argv: vec!["codex".into()],
+                status_app: Some("codex".to_string()),
+                status_word: Some("done".to_string()),
+                status_ms: Some((now_secs - 100) * 1000),
+                turn: 2,
+                ..Default::default()
+            },
+        );
+        world.terminals.insert(
+            "t_other".to_string(),
+            TerminalInfo {
+                address: "t_other".to_string(),
+                title: "zsh".to_string(),
+                cwd: proj.to_string_lossy().into_owned(),
+                fg_name: Some("zsh".to_string()),
+                ..Default::default()
+            },
+        );
+        world.doc.spaces.push(SharedSpace {
+            id: "s1".to_string(),
+            name: "Main".to_string(),
+            folder: String::new(),
+            tabs: vec![
+                SharedTab {
+                    id: "tab1".to_string(),
+                    name: "main".to_string(),
+                    root: serde_json::json!({
+                        "type": "block",
+                        "content": { "terminal": "t_main" }
+                    }),
+                    rest: Default::default(),
+                },
+                SharedTab {
+                    id: "tab2".to_string(),
+                    name: "other".to_string(),
+                    root: serde_json::json!({
+                        "type": "block",
+                        "content": { "terminal": "t_other" }
+                    }),
+                    rest: Default::default(),
+                },
+            ],
+            rest: Default::default(),
+        });
+        world.active_space_idx = 0;
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab1".to_string());
+        world
+            .active_term_by_tab
+            .insert("tab1".to_string(), "t_main".to_string());
+        world
+            .active_term_by_tab
+            .insert("tab2".to_string(), "t_other".to_string());
+
+        // Settled turn 2 -> pins "sess-1"
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Working turn 3 -> sends pinned_session_id = Some("sess-1"), conversation_id = None
+        tracker.invalidate_terminal("t_main");
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("working".to_string());
+            t.status_ms = Some((now_secs - 50) * 1000);
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed.lock().unwrap()[1].conversation_id, None);
+        assert_eq!(
+            observed.lock().unwrap()[1].pinned_session_id.as_deref(),
+            Some("sess-1")
+        );
+
+        // Settled turn 3 -> must NOT send pinned_session_id; collector returns "sess-2" (/new!)
+        tracker.invalidate_terminal("t_main");
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("done".to_string());
+            t.status_ms = Some((now_secs - 20) * 1000);
+            t.turn = 3;
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed.lock().unwrap()[2].pinned_session_id, None);
+        assert_eq!(observed.lock().unwrap()[2].status_secs, Some(now_secs - 20));
+
+        // Working turn 4 -> sends updated pinned_session_id = Some("sess-2")
+        tracker.invalidate_terminal("t_main");
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("working".to_string());
+            t.status_ms = Some((now_secs - 10) * 1000);
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            observed.lock().unwrap()[3].pinned_session_id.as_deref(),
+            Some("sess-2")
+        );
+
+        // Settled turn 4 returning resolved_session_id = None clears prior "sess-2" pin
+        tracker.invalidate_terminal("t_main");
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("done".to_string());
+            t.turn = 4;
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Next working turn has pinned_session_id == None (cannot resurrect cleared pin!)
+        tracker.invalidate_terminal("t_main");
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("working".to_string());
+            t.status_ms = Some((now_secs - 8) * 1000);
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            observed.lock().unwrap().last().unwrap().pinned_session_id,
+            None
+        );
+
+        // Settled turn 5 -> pin "sess-3", then bounce through plain shell synchronously inside focused_quota
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("done".to_string());
+            t.turn = 5;
+            t.status_ms = Some((now_secs - 5) * 1000);
+        }
+        tracker.invalidate_terminal("t_main");
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap(); // pops Some("sess-3")
+
+        // Focused terminal exits to plain shell -> focused_quota returns None and clears pin synchronously
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.fg_name = Some("zsh".to_string());
+            t.fg_argv = vec!["zsh".into()];
+            t.status_app = None;
+            t.status_word = None;
+        }
+        assert!(tracker.focused_quota(&world).is_none());
+
+        // Agent restarts in same terminal at SAME turn & SAME cwd -> pin must be None
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.fg_name = Some("codex".to_string());
+            t.fg_argv = vec!["codex".into()];
+            t.status_app = Some("codex".to_string());
+            t.status_word = Some("working".to_string());
+            t.status_ms = Some((now_secs - 2) * 1000);
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            observed.lock().unwrap().last().unwrap().pinned_session_id,
+            None
+        );
+
+        // Unfocused terminal lifecycle clearing via observe_world (fg_argv change & exited state)
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("done".to_string());
+            t.turn = 6;
+        }
+        tracker.invalidate_terminal("t_main");
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Switch focus away to tab2 ("t_other"), mutate t_main.fg_argv while unfocused, call observe_world
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab2".to_string());
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.fg_argv = vec!["codex".into(), "--continue".into()];
+        }
+        tracker.observe_world(&world);
+        // Switch back to tab1 while working -> pin was cleared while unfocused
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab1".to_string());
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("working".to_string());
+        }
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            observed.lock().unwrap().last().unwrap().pinned_session_id,
+            None
+        );
+
+        // Unfocused terminal transitioning to state = "exited" clears pin via observe_world
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.status_word = Some("done".to_string());
+            t.turn = 7;
+        }
+        tracker.invalidate_terminal("t_main");
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab2".to_string());
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.state = "exited".to_string();
+        }
+        tracker.observe_world(&world);
+        {
+            let t = world.terminals.get_mut("t_main").unwrap();
+            t.state = "running".to_string();
+            t.status_word = Some("working".to_string());
+        }
+        world
+            .active_tab_by_space
+            .insert("s1".to_string(), "tab1".to_string());
+        let _ = tracker.focused_quota(&world);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            observed.lock().unwrap().last().unwrap().pinned_session_id,
+            None
+        );
+
+        // 2. Codex / Claude / OpenCode working-pin timestamp gate + cwd-before-cap scan order
+        let codex_dir = tmp_dir.join("codex_gate");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let target_codex = codex_dir.join("target.jsonl");
+        {
+            let mut f = File::create(&target_codex).unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"codex-old\",\"cwd\":{:?},\"source\":\"cli\"}}}}",
+                proj.to_string_lossy()
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":400000,\"last_token_usage\":{{\"input_tokens\":31000}}}}}}}}",
+                now_secs - 200
+            )
+            .unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(300))
+                .unwrap();
+        }
+        // Stale pin (eff_ts = now - 200 < work_start(now - 50) - 5) fails closed; active & explicit succeed
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                Some("codex-old"),
+                None,
+                Some(now_secs - 50),
+                now_secs,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                Some("codex-old"),
+                None,
+                Some(now_secs - 196),
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 31_000,
+                    window: Some(400_000),
+                }),
+                Some("codex-old".to_string()),
+            )
+        );
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                Some("codex-old"),
+                None,
+                None,
+                Some(now_secs - 50),
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 31_000,
+                    window: Some(400_000),
+                }),
+                Some("codex-old".to_string()),
+            )
+        );
+
+        // Populate 70 newer Codex noise files in another directory -> target still found past 64 noise files
+        for idx in 0..70 {
+            let p = codex_dir.join(format!("noise_{idx:03}.jsonl"));
+            let mut f = File::create(&p).unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"noise-{idx}\",\"cwd\":{:?},\"source\":\"cli\"}}}}",
+                proj_noise.to_string_lossy()
+            )
+            .unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(10))
+                .unwrap();
+        }
+        assert_eq!(
+            collect_codex_context_and_session_from_sessions_dir(
+                &codex_dir,
+                &proj.to_string_lossy(),
+                None,
+                Some("codex-old"),
+                None,
+                Some(now_secs - 196),
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 31_000,
+                    window: Some(400_000),
+                }),
+                Some("codex-old".to_string()),
+            )
+        );
+
+        // Claude working-pin timestamp gate + cwd-before-cap past 36 newer noise files
+        let claude_root = tmp_dir.join("claude_gate");
+        fs::create_dir_all(claude_root.join("proj")).unwrap();
+        fs::create_dir_all(claude_root.join("noise")).unwrap();
+        let target_claude = claude_root.join("proj/claude-old.jsonl");
+        {
+            let mut f = File::create(&target_claude).unwrap();
+            writeln!(
+                f,
+                "{{\"sessionId\":\"claude-old\",\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":false,\"message\":{{\"usage\":{{\"input_tokens\":62000}}}}}}",
+                proj.to_string_lossy(),
+                now_secs - 200
+            )
+            .unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(300))
+                .unwrap();
+        }
+        for idx in 0..36 {
+            let p = claude_root.join(format!("noise/noise_{idx:02}.jsonl"));
+            let mut f = File::create(&p).unwrap();
+            writeln!(
+                f,
+                "{{\"sessionId\":\"cn-{idx}\",\"cwd\":{:?},\"timestamp\":{},\"isSidechain\":false,\"message\":{{\"usage\":{{\"input_tokens\":500}}}}}}",
+                proj_noise.to_string_lossy(),
+                now_secs - 10
+            )
+            .unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(10))
+                .unwrap();
+        }
+        assert_eq!(
+            collect_claude_context_and_session_from_dir(
+                &claude_root,
+                &proj.to_string_lossy(),
+                None,
+                Some("claude-old"),
+                None,
+                Some(now_secs - 50),
+                now_secs,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            collect_claude_context_and_session_from_dir(
+                &claude_root,
+                &proj.to_string_lossy(),
+                None,
+                Some("claude-old"),
+                None,
+                Some(now_secs - 196),
+                now_secs,
+            ),
+            (
+                Some(ContextUsage {
+                    tokens: 62_000,
+                    window: None,
+                }),
+                Some("claude-old".to_string()),
+            )
+        );
+
+        // OpenCode working-pin timestamp gate
+        let oc_db = tmp_dir.join("oc_gate.db");
+        let py_oc = r#"
+import json, sqlite3, sys
+db_path, proj, msg_ts = sys.argv[1:4]
+msg_ms = int(msg_ts) * 1000
+conn = sqlite3.connect(db_path)
+conn.execute(
+    "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, time_updated INTEGER, time_created INTEGER)"
+)
+conn.execute(
+    "CREATE TABLE session_message (session_id TEXT, type TEXT, time_created INTEGER, data TEXT)"
+)
+conn.execute("INSERT INTO session VALUES (?,?,?,?,?)", ("oc_pin", proj, None, msg_ms, msg_ms))
+conn.execute(
+    "INSERT INTO session_message VALUES (?,?,?,?)",
+    ("oc_pin", "assistant", msg_ms, json.dumps({"tokens": {"input": 27000, "output": 20}})),
+)
+conn.commit()
+"#;
+        let old_ts_s = (now_secs - 200).to_string();
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_oc),
+                oc_db.as_os_str(),
+                proj.as_os_str(),
+                OsStr::new(&old_ts_s),
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+        let cfg = QuotaFileConfig::default();
+        assert!(matches!(
+            collect_opencode_metrics_from_db(
+                &oc_db,
+                now_secs,
+                &cfg,
+                Some(&AgySessionHint {
+                    pinned_session_id: Some("oc_pin".to_string()),
+                    cwd: Some(proj.to_string_lossy().into_owned()),
+                    working_since_secs: Some(now_secs - 50),
+                    is_working: true,
+                    ..Default::default()
+                }),
+            ),
+            QuotaFetchOutcome::Authoritative {
+                context: None,
+                resolved_session_id: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            collect_opencode_metrics_from_db(
+                &oc_db,
+                now_secs,
+                &cfg,
+                Some(&AgySessionHint {
+                    pinned_session_id: Some("oc_pin".to_string()),
+                    cwd: Some(proj.to_string_lossy().into_owned()),
+                    working_since_secs: Some(now_secs - 196),
+                    is_working: true,
+                    ..Default::default()
+                }),
+            ),
+            QuotaFetchOutcome::Authoritative {
+                context: Some(ContextUsage {
+                    tokens: 27_000,
+                    window: None
+                }),
+                resolved_session_id: Some(ref sid),
+                ..
+            } if sid == "oc_pin"
+        ));
+        assert!(matches!(
+            collect_opencode_metrics_from_db(
+                &oc_db,
+                now_secs,
+                &cfg,
+                Some(&AgySessionHint {
+                    conversation_id: Some("oc_pin".to_string()),
+                    cwd: Some(proj.to_string_lossy().into_owned()),
+                    working_since_secs: Some(now_secs - 50),
+                    is_working: true,
+                    ..Default::default()
+                }),
+            ),
+            QuotaFetchOutcome::Authoritative {
+                context: Some(ContextUsage {
+                    tokens: 27_000,
+                    window: None
+                }),
+                resolved_session_id: Some(ref sid),
+                ..
+            } if sid == "oc_pin"
+        ));
+
+        // 3. Antigravity working-pin DB revalidation
+        let agy_root = tmp_dir.join("agy_gate");
+        fs::create_dir_all(agy_root.join("brain")).unwrap();
+        let agy_db = agy_root.join("conversation_summaries.db");
+        let py_agy = r#"
+import datetime, json, sqlite3, sys
+db_path, proj, idle_s, active_s = sys.argv[1:5]
+conn = sqlite3.connect(db_path)
+conn.execute(
+    "CREATE TABLE conversation_summaries ("
+    "conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, "
+    "parent_conversation_id TEXT, not_fully_idle INTEGER, last_modified_time TEXT)"
+)
+uri = json.dumps(["file://" + proj])
+fmt = lambda sec: datetime.datetime.fromtimestamp(int(sec), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+conn.executemany(
+    "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?)",
+    [
+        ("conv_old_idle", "Older", uri, "", 0, fmt(idle_s)),
+        ("conv_a1", "Active One", uri, "", 1, fmt(active_s)),
+        ("conv_a2", "Active Two", uri, "", 1, fmt(active_s)),
+    ],
+)
+conn.commit()
+"#;
+        let idle_s = (now_secs - 500).to_string();
+        let active_s = (now_secs - 10).to_string();
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_agy),
+                agy_db.as_os_str(),
+                proj.as_os_str(),
+                OsStr::new(&idle_s),
+                OsStr::new(&active_s),
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+
+        // Active pin disambiguates 2 concurrent active conversations
+        let agy_pinned_active = resolve_antigravity_session_with_root(
+            &agy_root,
+            &AgySessionHint {
+                pinned_session_id: Some("conv_a1".to_string()),
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                is_working: true,
+                ..Default::default()
+            },
+        );
+        assert!(!agy_pinned_active.context_ambiguous);
+        assert_eq!(agy_pinned_active.root_id.as_deref(), Some("conv_a1"));
+
+        // Settled turn ignores stale pinned_session_id and picks conv_old_idle by status_secs
+        let agy_settled = resolve_antigravity_session_with_root(
+            &agy_root,
+            &AgySessionHint {
+                pinned_session_id: Some("conv_a1".to_string()),
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                status_secs: Some(now_secs - 500),
+                is_working: false,
+                ..Default::default()
+            },
+        );
+        assert!(!agy_settled.context_ambiguous);
+        assert_eq!(agy_settled.root_id.as_deref(), Some("conv_old_idle"));
+
+        // Idle stale pin is rejected in favor of a single newly active conversation
+        let py_agy_single = r#"
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = 'conv_a2'")
+conn.commit()
+"#;
+        assert!(run_command_stdout_with_timeout(
+            "python3",
+            [
+                OsStr::new("-c"),
+                OsStr::new(py_agy_single),
+                agy_db.as_os_str()
+            ],
+            Duration::from_secs(3),
+        )
+        .is_some());
+        let agy_idle_pin = resolve_antigravity_session_with_root(
+            &agy_root,
+            &AgySessionHint {
+                pinned_session_id: Some("conv_old_idle".to_string()),
+                cwd: Some(proj.to_string_lossy().into_owned()),
+                is_working: true,
+                ..Default::default()
+            },
+        );
+        assert!(!agy_idle_pin.context_ambiguous);
+        assert_eq!(agy_idle_pin.root_id.as_deref(), Some("conv_a1"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

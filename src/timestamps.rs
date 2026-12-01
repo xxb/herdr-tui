@@ -25,12 +25,22 @@ const ANCHOR_REFINE_WINDOW: Duration = Duration::from_millis(600);
 const SAME_TURN_DEDUP_SECS: u64 = 3;
 const MAX_ANCHOR_CHARS: usize = 100;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyTimestampEntry {
     pub turn: u64,
     pub completed_at_secs: u64,
     #[serde(default)]
     pub anchor_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObserveOutcome {
+    pub changed: bool,
+    pub completed_addrs: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +133,133 @@ pub fn format_reply_timestamp_short(completed_at_secs: u64, utc_offset_secs: i64
     format!("{ch:02}:{cmin:02}")
 }
 
+/// Formats local context usage concisely without inventing hardcoded model window limits:
+/// `ctx 154k` without window, or `ctx 22k/475k (5%)` when the log reports window size.
+pub fn format_context_usage(tokens: u64, window: Option<u64>) -> String {
+    let tok_s = crate::usage::format_tokens(tokens);
+    match window.filter(|&w| w > 0) {
+        Some(w) => {
+            let win_s = crate::usage::format_tokens(w);
+            let pct = ((tokens as f64 / w as f64) * 100.0).round() as u64;
+            format!("ctx {tok_s}/{win_s} ({pct}%)")
+        }
+        None => format!("ctx {tok_s}"),
+    }
+}
+
+/// Compact context usage without percentage (`ctx 22k/475k` or `ctx 154k`).
+pub fn format_context_usage_compact(tokens: u64, window: Option<u64>) -> String {
+    let tok_s = crate::usage::format_tokens(tokens);
+    match window.filter(|&w| w > 0) {
+        Some(w) => format!("ctx {tok_s}/{}", crate::usage::format_tokens(w)),
+        None => format!("ctx {tok_s}"),
+    }
+}
+
+/// Formats full reply completion metadata (`HH:MM · ctx ...`, or `HH:MM` without context).
+pub fn format_reply_meta_full(
+    entry: &ReplyTimestampEntry,
+    now_secs: u64,
+    utc_offset_secs: i64,
+) -> String {
+    let ts = format_reply_timestamp(entry.completed_at_secs, now_secs, utc_offset_secs);
+    match entry.context_tokens.filter(|&t| t > 0) {
+        Some(tokens) => format!(
+            "{ts} · {}",
+            format_context_usage(tokens, entry.context_window)
+        ),
+        None => ts,
+    }
+}
+
+/// Formats reply metadata to fit within `max_width` display columns by degrading gracefully
+/// from full time+context down to compact context, time only, or short `HH:MM`.
+pub fn format_reply_meta_for_width(
+    entry: &ReplyTimestampEntry,
+    now_secs: u64,
+    utc_offset_secs: i64,
+    max_width: usize,
+) -> String {
+    let full_ts = format_reply_timestamp(entry.completed_at_secs, now_secs, utc_offset_secs);
+    let short_ts = format_reply_timestamp_short(entry.completed_at_secs, utc_offset_secs);
+    let mut candidates = Vec::with_capacity(5);
+    if let Some(tokens) = entry.context_tokens.filter(|&t| t > 0) {
+        candidates.push(format!(
+            "{full_ts} · {}",
+            format_context_usage(tokens, entry.context_window)
+        ));
+        if entry.context_window.is_some_and(|w| w > 0) {
+            candidates.push(format!(
+                "{full_ts} · {}",
+                format_context_usage_compact(tokens, entry.context_window)
+            ));
+            candidates.push(format!(
+                "{full_ts} · ctx {}",
+                crate::usage::format_tokens(tokens)
+            ));
+        }
+    }
+    candidates.push(full_ts);
+    if !candidates.contains(&short_ts) {
+        candidates.push(short_ts.clone());
+    }
+    candidates
+        .into_iter()
+        .find(|c| c.width() <= max_width)
+        .unwrap_or(short_ts)
+}
+
+/// Builds deduplicated richest-to-tightest candidates for bottom status-bar slack rendering.
+pub fn build_bottom_bar_reply_candidates(
+    entry: Option<&ReplyTimestampEntry>,
+    live_context: Option<crate::usage::ContextUsage>,
+    now_secs: u64,
+    utc_offset_secs: i64,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    let eff_ctx = entry
+        .and_then(|e| {
+            e.context_tokens
+                .filter(|&t| t > 0)
+                .map(|tokens| (tokens, e.context_window))
+        })
+        .or_else(|| {
+            live_context
+                .filter(|c| c.tokens > 0)
+                .map(|c| (c.tokens, c.window))
+        });
+
+    if let Some(e) = entry {
+        let full_ts = format_reply_timestamp(e.completed_at_secs, now_secs, utc_offset_secs);
+        let short_ts = format_reply_timestamp_short(e.completed_at_secs, utc_offset_secs);
+        if let Some((tokens, window)) = eff_ctx {
+            push_unique(format!(
+                "{full_ts} · {}",
+                format_context_usage(tokens, window)
+            ));
+            push_unique(format!(
+                "{full_ts} · {}",
+                format_context_usage_compact(tokens, window)
+            ));
+            let tok_only = crate::usage::format_tokens(tokens);
+            push_unique(format!("{full_ts} · ctx {tok_only}"));
+            push_unique(format!("{short_ts} · ctx {tok_only}"));
+        }
+        push_unique(full_ts);
+        push_unique(short_ts);
+    } else if let Some(c) = live_context.filter(|c| c.tokens > 0) {
+        push_unique(format_context_usage(c.tokens, c.window));
+        push_unique(format_context_usage_compact(c.tokens, c.window));
+        push_unique(format!("ctx {}", crate::usage::format_tokens(c.tokens)));
+    }
+    out
+}
+
 pub(crate) fn normalize_anchor_line(raw: &str) -> String {
     let mut collapsed = String::with_capacity(raw.len().min(MAX_ANCHOR_CHARS + 16));
     let mut prev_ws = true;
@@ -198,10 +335,22 @@ pub(crate) fn match_anchor_tail(candidate_lines: &[String], anchor_lines: &[Stri
         if len == 1 && a1.chars().count() >= 12 && line_matches_anchor(&candidate_lines[0], a1) {
             return true;
         }
-        // Tolerate differing soft-wrap widths between `vt100` and `terminal.read`.
-        let joined_anchor = format!("{a0} {a1}");
-        joined_anchor.chars().count() >= 16
-            && line_matches_anchor(&candidate_lines[len - 1], &joined_anchor)
+        // Tolerate differing soft/hard-wrap widths between `vt100` and `terminal.read` (including CJK tight joins).
+        for joined_anchor in [format!("{a0} {a1}"), format!("{a0}{a1}")] {
+            if joined_anchor.chars().count() >= 16
+                && line_matches_anchor(&candidate_lines[len - 1], &joined_anchor)
+            {
+                return true;
+            }
+        }
+        len >= 2
+            && a1.chars().count() >= 16
+            && [
+                format!("{} {}", candidate_lines[len - 2], candidate_lines[len - 1]),
+                format!("{}{}", candidate_lines[len - 2], candidate_lines[len - 1]),
+            ]
+            .iter()
+            .any(|joined_cand| line_matches_anchor(joined_cand, a1))
     } else {
         let a0 = &anchor_lines[0];
         if line_matches_anchor(&candidate_lines[len - 1], a0) {
@@ -209,10 +358,12 @@ pub(crate) fn match_anchor_tail(candidate_lines: &[String], anchor_lines: &[Stri
         }
         len >= 2
             && a0.chars().count() >= 16
-            && line_matches_anchor(
-                &format!("{} {}", candidate_lines[len - 2], candidate_lines[len - 1]),
-                a0,
-            )
+            && [
+                format!("{} {}", candidate_lines[len - 2], candidate_lines[len - 1]),
+                format!("{}{}", candidate_lines[len - 2], candidate_lines[len - 1]),
+            ]
+            .iter()
+            .any(|joined_cand| line_matches_anchor(joined_cand, a0))
     }
 }
 
@@ -328,16 +479,12 @@ impl Drop for ScrollbackRestoreGuard<'_> {
     }
 }
 
-/// Captures up to 2 normalized tail lines of the latest agent response currently visible on
-/// `screen` (stripping trailing input prompts, rules, and chrome), always restoring scrollback.
-pub fn extract_response_tail_anchor(screen: &mut vt100::Screen) -> Vec<String> {
-    let orig_sb = screen.scrollback();
-    let guard = ScrollbackRestoreGuard { screen, orig_sb };
-    guard.screen.set_scrollback(0);
-    let (rows_nz, cols_nz) = guard.screen.size();
-    let (rows, cols) = (rows_nz.get(), cols_nz.get());
-    let mut lines = extract_screen_logical_lines(guard.screen, rows, cols);
-
+fn stripped_tail_logical_lines(
+    screen: &vt100::Screen,
+    mut lines: Vec<ScreenLogicalLine>,
+    rows: u16,
+    cols: u16,
+) -> Option<Vec<ScreenLogicalLine>> {
     while lines.last().is_some_and(is_skippable_tail_line) {
         lines.pop();
     }
@@ -357,7 +504,7 @@ pub fn extract_response_tail_anchor(screen: &mut vt100::Screen) -> Vec<String> {
             > 0;
         let has_body_above = lines[..last_idx].iter().any(|l| !is_skippable_tail_line(l));
         let summary_row_below_blank = lines[last_idx].end_row + 1 < rows
-            && row_is_blank_on_screen(guard.screen, lines[last_idx].end_row + 1, cols);
+            && row_is_blank_on_screen(screen, lines[last_idx].end_row + 1, cols);
         if has_body_above && (has_blank_before_summary || !summary_row_below_blank) {
             lines.pop();
             while lines.last().is_some_and(is_skippable_tail_line) {
@@ -366,12 +513,25 @@ pub fn extract_response_tail_anchor(screen: &mut vt100::Screen) -> Vec<String> {
         }
     }
 
-    let Some(last_non_blank) = lines.last() else {
+    let last_non_blank = lines.last()?;
+    if is_agent_user_prompt(strip_optional_box_edges(last_non_blank.raw.trim())) {
+        return None;
+    }
+    Some(lines)
+}
+
+/// Captures up to 2 normalized tail lines of the latest agent response currently visible on
+/// `screen` (stripping trailing input prompts, rules, and chrome), always restoring scrollback.
+pub fn extract_response_tail_anchor(screen: &mut vt100::Screen) -> Vec<String> {
+    let orig_sb = screen.scrollback();
+    let guard = ScrollbackRestoreGuard { screen, orig_sb };
+    guard.screen.set_scrollback(0);
+    let (rows_nz, cols_nz) = guard.screen.size();
+    let (rows, cols) = (rows_nz.get(), cols_nz.get());
+    let raw_lines = extract_screen_logical_lines(guard.screen, rows, cols);
+    let Some(lines) = stripped_tail_logical_lines(guard.screen, raw_lines, rows, cols) else {
         return Vec::new();
     };
-    if is_agent_user_prompt(strip_optional_box_edges(last_non_blank.raw.trim())) {
-        return Vec::new();
-    }
 
     let mut tail = Vec::new();
     for line in lines.iter().rev() {
@@ -411,9 +571,58 @@ fn vt_row_is_safe_blank_for_overlay(screen: &vt100::Screen, row: u16, cols: u16)
     true
 }
 
+fn match_anchor_at_non_empty(
+    non_empty: &[&ScreenLogicalLine],
+    idx: usize,
+    anchor_lines: &[String],
+) -> bool {
+    if anchor_lines.is_empty() {
+        return false;
+    }
+    if anchor_lines.len() >= 2 {
+        let a0 = &anchor_lines[anchor_lines.len() - 2];
+        let a1 = &anchor_lines[anchor_lines.len() - 1];
+        if line_matches_anchor(&non_empty[idx].norm, a1)
+            && ((idx > 0 && line_matches_anchor(&non_empty[idx - 1].norm, a0))
+                || (idx == 0 && a1.chars().count() >= 12))
+        {
+            return true;
+        }
+        // Narrow -> wide reflow (two anchored lines merged onto one line, including CJK tight join)
+        for joined in [format!("{a0} {a1}"), format!("{a0}{a1}")] {
+            if joined.chars().count() >= 16 && line_matches_anchor(&non_empty[idx].norm, &joined) {
+                return true;
+            }
+        }
+        // Wide -> narrow reflow (one anchored line split across two lines)
+        idx > 0
+            && a1.chars().count() >= 16
+            && [
+                format!("{} {}", non_empty[idx - 1].norm, non_empty[idx].norm),
+                format!("{}{}", non_empty[idx - 1].norm, non_empty[idx].norm),
+            ]
+            .iter()
+            .any(|joined| line_matches_anchor(joined, a1))
+    } else {
+        let a0 = &anchor_lines[0];
+        if line_matches_anchor(&non_empty[idx].norm, a0) {
+            return true;
+        }
+        idx > 0
+            && a0.chars().count() >= 16
+            && [
+                format!("{} {}", non_empty[idx - 1].norm, non_empty[idx].norm),
+                format!("{}{}", non_empty[idx - 1].norm, non_empty[idx].norm),
+            ]
+            .iter()
+            .any(|joined| line_matches_anchor(joined, a0))
+    }
+}
+
 /// Computes non-destructive per-screen-row timestamp overlays across `0..annot_rows`
 /// (`annot_rows = row_start + rows`). Overlays are placed ONLY onto safe blank separator
-/// rows immediately below matched response tails and within `row_start..annot_rows`.
+/// rows immediately below matched response tails (or, when `allow_tail_fallback` is true for
+/// the current settled turn, below the verified screen reply tail) within `row_start..annot_rows`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_vt_timestamp_overlays(
     screen: &vt100::Screen,
@@ -422,6 +631,7 @@ pub fn compute_vt_timestamp_overlays(
     cols: u16,
     scrollback_offset: usize,
     entries: &[ReplyTimestampEntry],
+    allow_tail_fallback: bool,
     now_secs: u64,
     utc_offset_secs: i64,
 ) -> Option<Vec<Option<VtTimestampOverlay>>> {
@@ -446,55 +656,84 @@ pub fn compute_vt_timestamp_overlays(
 
     let mut overlays = vec![None; usize::from(annot_rows)];
     let mut placed_any = false;
-    let mut upper_bound = non_empty.len();
+    let place_overlay = |overlays: &mut [Option<VtTimestampOverlay>],
+                         target_row: u16,
+                         indent: u16,
+                         entry: &ReplyTimestampEntry|
+     -> bool {
+        if target_row < row_start || target_row >= annot_rows {
+            return false;
+        }
+        if overlays[usize::from(target_row)].is_some() {
+            return false;
+        }
+        if cursor_row == Some(target_row) {
+            return false;
+        }
+        if !vt_row_is_safe_blank_for_overlay(screen, target_row, eff_cols) {
+            return false;
+        }
+        let preferred_col = indent.min(2);
+        let max_pref = usize::from(eff_cols.saturating_sub(preferred_col));
+        let mut label = format_reply_meta_for_width(entry, now_secs, utc_offset_secs, max_pref);
+        let col = if preferred_col.saturating_add(label.width() as u16) <= eff_cols {
+            preferred_col
+        } else {
+            label = format_reply_meta_for_width(
+                entry,
+                now_secs,
+                utc_offset_secs,
+                usize::from(eff_cols),
+            );
+            0
+        };
+        let label_w = label.width() as u16;
+        if label_w == 0 || label_w > eff_cols {
+            return false;
+        }
+        overlays[usize::from(target_row)] = Some(VtTimestampOverlay { col, text: label });
+        true
+    };
 
-    for entry in entries.iter().rev() {
+    let mut upper_bound = non_empty.len();
+    let last_entry_idx = entries.len() - 1;
+    let mut latest_matched = false;
+
+    for (entry_idx, entry) in entries.iter().enumerate().rev() {
         if entry.anchor_lines.is_empty() || upper_bound == 0 {
             continue;
         }
-        let matched_idx = (0..upper_bound).rev().find(|&idx| {
-            if entry.anchor_lines.len() >= 2 {
-                let a0 = &entry.anchor_lines[entry.anchor_lines.len() - 2];
-                let a1 = &entry.anchor_lines[entry.anchor_lines.len() - 1];
-                line_matches_anchor(&non_empty[idx].norm, a1)
-                    && ((idx > 0 && line_matches_anchor(&non_empty[idx - 1].norm, a0))
-                        || (idx == 0 && a1.chars().count() >= 12))
-            } else {
-                line_matches_anchor(&non_empty[idx].norm, &entry.anchor_lines[0])
-            }
-        });
+        let matched_idx = (0..upper_bound)
+            .rev()
+            .find(|&idx| match_anchor_at_non_empty(&non_empty, idx, &entry.anchor_lines));
         let Some(idx) = matched_idx else {
             continue;
         };
+        if entry_idx == last_entry_idx {
+            latest_matched = true;
+        }
         upper_bound = idx;
 
         let target_row = non_empty[idx].end_row.saturating_add(1);
-        if target_row < row_start || target_row >= annot_rows {
-            continue;
+        if place_overlay(&mut overlays, target_row, non_empty[idx].indent, entry) {
+            placed_any = true;
         }
-        if overlays[usize::from(target_row)].is_some() {
-            continue;
-        }
-        if cursor_row == Some(target_row) {
-            continue;
-        }
-        if !vt_row_is_safe_blank_for_overlay(screen, target_row, eff_cols) {
-            continue;
-        }
+    }
 
-        let label = format_reply_timestamp(entry.completed_at_secs, now_secs, utc_offset_secs);
-        let label_w = label.width() as u16;
-        if label_w == 0 || label_w > eff_cols {
-            continue;
+    if allow_tail_fallback && !latest_matched {
+        if let Some(stripped) = stripped_tail_logical_lines(screen, logical, annot_rows, eff_cols) {
+            if let Some(tail_line) = stripped.last() {
+                let target_row = tail_line.end_row.saturating_add(1);
+                if place_overlay(
+                    &mut overlays,
+                    target_row,
+                    tail_line.indent,
+                    &entries[last_entry_idx],
+                ) {
+                    placed_any = true;
+                }
+            }
         }
-        let preferred_col = non_empty[idx].indent.min(2);
-        let col = if preferred_col.saturating_add(label_w) <= eff_cols {
-            preferred_col
-        } else {
-            0
-        };
-        overlays[usize::from(target_row)] = Some(VtTimestampOverlay { col, text: label });
-        placed_any = true;
     }
 
     placed_any.then_some(overlays)
@@ -551,6 +790,10 @@ fn merge_terminal_entries(
             if !local.anchor_lines.is_empty() {
                 d.anchor_lines = local.anchor_lines.clone();
             }
+            if local.context_tokens.is_some() {
+                d.context_tokens = local.context_tokens;
+                d.context_window = local.context_window;
+            }
         } else {
             disk_list.push(local.clone());
         }
@@ -597,50 +840,106 @@ impl ReplyTimestampStore {
         }
     }
 
+    fn maybe_seed_settled_terminal(
+        &mut self,
+        addr: &str,
+        info: &TerminalInfo,
+        now_inst: Instant,
+    ) -> bool {
+        if !info.is_agent()
+            || matches!(
+                info.agent_state(),
+                AgentState::Working | AgentState::Blocked
+            )
+            || info.turn == 0
+        {
+            return false;
+        }
+        let Some(status_secs) = info.status_ms.map(|ms| ms / 1000).filter(|&s| s > 0) else {
+            return false;
+        };
+        let key = self.cache_key(addr);
+        let list = self.entries.entry(key).or_default();
+        if list.last().is_some_and(|last| info.turn <= last.turn) {
+            return false;
+        }
+        list.push(ReplyTimestampEntry {
+            turn: info.turn,
+            completed_at_secs: status_secs,
+            anchor_lines: Vec::new(),
+            context_tokens: None,
+            context_window: None,
+        });
+        self.pending_anchors.insert(
+            addr.to_string(),
+            PendingAnchorCapture {
+                deadline: now_inst + ANCHOR_REFINE_WINDOW,
+                waiting_for_attach: true,
+                last_vt_seq: 0,
+            },
+        );
+        true
+    }
+
     /// Initializes baseline state for already-existing terminals so pre-existing
-    /// completed turns never receive fabricated completion timestamps on attach/startup.
+    /// settled agent turns can immediately seed their latest completion time from
+    /// `herdr-core`'s native `status_ms` without inventing timestamps when absent.
     pub fn seed_from_world(&mut self, world: &World) {
+        let now_inst = Instant::now();
+        let now_secs = crate::usage::now_unix_secs();
+        let mut seeded_any = false;
         for (addr, info) in &world.terminals {
             self.prev_state.insert(
                 addr.clone(),
                 (info.agent_state(), info.turn, info.is_agent()),
             );
+            if self.maybe_seed_settled_terminal(addr, info, now_inst) {
+                seeded_any = true;
+            }
+        }
+        if seeded_any {
+            self.prune(now_secs);
+            self.save_to_disk(now_secs);
         }
     }
 
-    pub fn entries_for(&self, addr: &str) -> &[ReplyTimestampEntry] {
-        let key = self.cache_key(addr);
-        self.entries.get(&key).map(Vec::as_slice).unwrap_or(&[])
-    }
-
-    fn latest_for(&self, addr: &str) -> Option<&ReplyTimestampEntry> {
-        let key = self.cache_key(addr);
-        self.entries.get(&key).and_then(|v| v.last())
-    }
-
-    /// Return the latest recorded timestamp only when it still corresponds to `info`'s current turn.
-    ///
-    /// This prevents stale pre-disconnect cache entries (including persisted `turn == 0` entries
-    /// from an older run or earlier turns that rolled out of the Clean-mode Reader window) from
-    /// silently attaching to newer unobserved replies via tail fallback or the bottom status bar.
-    pub fn latest_for_current_turn(
-        &self,
+    /// Updates the latest timestamp entry for `addr` with local passive context usage once
+    /// the current turn has settled. Returns `true` when visible metadata changed.
+    pub fn update_latest_context_for_current_turn(
+        &mut self,
         addr: &str,
         info: &TerminalInfo,
-    ) -> Option<&ReplyTimestampEntry> {
-        let latest = self.latest_for(addr)?;
-        if info.turn > 0 {
-            let matches_current = latest.turn == info.turn
-                || (latest.turn == 0 && self.provisional_turn.get(addr) == Some(&info.turn));
-            matches_current.then_some(latest)
-        } else {
-            (self.provisional_turn.get(addr) == Some(&0)).then_some(latest)
+        ctx: crate::usage::ContextUsage,
+        now_secs: u64,
+    ) -> bool {
+        if !info.is_agent()
+            || matches!(
+                info.agent_state(),
+                AgentState::Working | AgentState::Blocked
+            )
+            || ctx.tokens == 0
+        {
+            return false;
         }
+        if self.latest_for_current_turn(addr, info).is_none() {
+            return false;
+        }
+        let key = self.cache_key(addr);
+        let Some(last) = self.entries.get_mut(&key).and_then(|v| v.last_mut()) else {
+            return false;
+        };
+        if last.context_tokens == Some(ctx.tokens) && last.context_window == ctx.window {
+            return false;
+        }
+        last.context_tokens = Some(ctx.tokens);
+        last.context_window = ctx.window;
+        self.prune(now_secs);
+        self.save_to_disk(now_secs);
+        true
     }
 
     /// Observes passive state transitions in `world` and captures/refines response tail anchors
-    /// from live attached `vt100::Screen` buffers. Returns `true` if visible timestamp state
-    /// changed and a redraw may be needed.
+    /// from live attached `vt100::Screen` buffers.
     pub fn observe_world(
         &mut self,
         world: &World,
@@ -649,9 +948,10 @@ impl ReplyTimestampStore {
         last_input_seq: Option<u64>,
         now_inst: Instant,
         now_secs: u64,
-    ) -> bool {
+    ) -> ObserveOutcome {
         let mut changed = false;
         let mut need_save = false;
+        let mut completed_addrs = Vec::new();
 
         if last_input_seq != self.last_seen_input_seq {
             self.last_seen_input_seq = last_input_seq;
@@ -677,6 +977,11 @@ impl ReplyTimestampStore {
             let cur = (info.agent_state(), info.turn, info.is_agent());
             let prev = self.prev_state.insert(addr.clone(), cur);
             let Some((prev_state, prev_turn, prev_is_agent)) = prev else {
+                if self.maybe_seed_settled_terminal(addr, info, now_inst) {
+                    changed = true;
+                    need_save = true;
+                    completed_addrs.push(addr.clone());
+                }
                 continue;
             };
 
@@ -697,6 +1002,14 @@ impl ReplyTimestampStore {
             if !turn_advanced && !settled_from_working {
                 continue;
             }
+
+            completed_addrs.push(addr.clone());
+
+            let completion_secs = info
+                .status_ms
+                .map(|ms| ms / 1000)
+                .filter(|&s| s > 0 && s.abs_diff(now_secs) <= 60)
+                .unwrap_or(now_secs);
 
             let mut extracted: Option<(Vec<String>, u64)> = None;
             with_screen(addr, &mut |scr, seq| {
@@ -730,13 +1043,15 @@ impl ReplyTimestampStore {
                     self.provisional_turn.remove(addr);
                     list.push(ReplyTimestampEntry {
                         turn: cur.1,
-                        completed_at_secs: now_secs,
+                        completed_at_secs: completion_secs,
                         anchor_lines: anchor,
+                        context_tokens: None,
+                        context_window: None,
                     });
                 } else if cur.1 == 0 {
                     let flicker_dup = list.last().is_some_and(|last| {
                         last.turn == 0
-                            && now_secs.saturating_sub(last.completed_at_secs)
+                            && completion_secs.saturating_sub(last.completed_at_secs)
                                 <= SAME_TURN_DEDUP_SECS
                             && (anchor.is_empty()
                                 || last.anchor_lines.is_empty()
@@ -751,8 +1066,10 @@ impl ReplyTimestampStore {
                     } else {
                         list.push(ReplyTimestampEntry {
                             turn: 0,
-                            completed_at_secs: now_secs,
+                            completed_at_secs: completion_secs,
                             anchor_lines: anchor,
+                            context_tokens: None,
+                            context_window: None,
                         });
                     }
                     self.provisional_turn.insert(addr.clone(), 0);
@@ -761,8 +1078,10 @@ impl ReplyTimestampStore {
                     // append a provisional entry without overwriting the previous turn.
                     list.push(ReplyTimestampEntry {
                         turn: 0,
-                        completed_at_secs: now_secs,
+                        completed_at_secs: completion_secs,
                         anchor_lines: anchor,
+                        context_tokens: None,
+                        context_window: None,
                     });
                     self.provisional_turn.insert(addr.clone(), cur.1);
                 }
@@ -773,8 +1092,10 @@ impl ReplyTimestampStore {
             } else {
                 list.push(ReplyTimestampEntry {
                     turn: cur.1,
-                    completed_at_secs: now_secs,
+                    completed_at_secs: completion_secs,
                     anchor_lines: anchor,
+                    context_tokens: None,
+                    context_window: None,
                 });
             }
 
@@ -799,9 +1120,14 @@ impl ReplyTimestampStore {
             if keep {
                 let key = self.cache_key(&addr);
                 with_screen(&addr, &mut |scr, vt_seq| {
-                    if pending.waiting_for_attach || vt_seq != pending.last_vt_seq {
+                    if vt_seq > 0 && (pending.waiting_for_attach || vt_seq != pending.last_vt_seq) {
                         let new_anchor = extract_response_tail_anchor(scr);
                         pending.last_vt_seq = vt_seq;
+                        if pending.waiting_for_attach {
+                            pending.waiting_for_attach = false;
+                            pending.deadline = now_inst + ANCHOR_REFINE_WINDOW;
+                            keep = true;
+                        }
                         if !new_anchor.is_empty() {
                             if let Some(last) =
                                 self.entries.get_mut(&key).and_then(|v| v.last_mut())
@@ -811,11 +1137,6 @@ impl ReplyTimestampStore {
                                     changed = true;
                                     need_save = true;
                                 }
-                            }
-                            if pending.waiting_for_attach {
-                                pending.waiting_for_attach = false;
-                                pending.deadline = now_inst + ANCHOR_REFINE_WINDOW;
-                                keep = true;
                             }
                         }
                     }
@@ -830,7 +1151,40 @@ impl ReplyTimestampStore {
             self.prune(now_secs);
             self.save_to_disk(now_secs);
         }
-        changed
+        ObserveOutcome {
+            changed,
+            completed_addrs,
+        }
+    }
+
+    pub fn entries_for(&self, addr: &str) -> &[ReplyTimestampEntry] {
+        let key = self.cache_key(addr);
+        self.entries.get(&key).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn latest_for(&self, addr: &str) -> Option<&ReplyTimestampEntry> {
+        let key = self.cache_key(addr);
+        self.entries.get(&key).and_then(|v| v.last())
+    }
+
+    /// Return the latest recorded timestamp only when it still corresponds to `info`'s current turn.
+    ///
+    /// This prevents stale pre-disconnect cache entries (including persisted `turn == 0` entries
+    /// from an older run or earlier turns that rolled out of the Clean-mode Reader window) from
+    /// silently attaching to newer unobserved replies via tail fallback or the bottom status bar.
+    pub fn latest_for_current_turn(
+        &self,
+        addr: &str,
+        info: &TerminalInfo,
+    ) -> Option<&ReplyTimestampEntry> {
+        let latest = self.latest_for(addr)?;
+        if info.turn > 0 {
+            let matches_current = latest.turn == info.turn
+                || (latest.turn == 0 && self.provisional_turn.get(addr) == Some(&info.turn));
+            matches_current.then_some(latest)
+        } else {
+            (self.provisional_turn.get(addr) == Some(&0)).then_some(latest)
+        }
     }
 
     fn prune(&mut self, now_secs: u64) {
@@ -1012,6 +1366,7 @@ mod tests {
                 turn: 1,
                 completed_at_secs: base_secs,
                 anchor_lines: vec!["> First question".to_string(), "Shared answer.".to_string()],
+                ..Default::default()
             },
             ReplyTimestampEntry {
                 turn: 2,
@@ -1020,6 +1375,7 @@ mod tests {
                     "> Second question".to_string(),
                     "Shared answer.".to_string(),
                 ],
+                ..Default::default()
             },
         ];
 
@@ -1030,6 +1386,7 @@ mod tests {
             50,
             0,
             &entries,
+            false,
             base_secs + 180,
             0,
         )
@@ -1056,6 +1413,7 @@ mod tests {
             turn: 1,
             completed_at_secs: base_secs,
             anchor_lines: vec!["Answer text.".to_string()],
+            ..Default::default()
         }];
         assert!(compute_vt_timestamp_overlays(
             tight.screen(),
@@ -1064,6 +1422,7 @@ mod tests {
             40,
             0,
             &tight_entries,
+            false,
             base_secs,
             0,
         )
@@ -1079,6 +1438,7 @@ mod tests {
             40,
             0,
             &tight_entries,
+            false,
             base_secs,
             0,
         )
@@ -1130,18 +1490,22 @@ mod tests {
         let now_secs = crate::usage::now_unix_secs();
         world.terminals.get_mut("t2").unwrap().status_word = Some("blocked".to_string());
         let mut seq1 = 1u64;
-        assert!(!store.observe_world(
-            &world,
-            |addr, cb| {
-                if addr == "t1" {
-                    cb(scr1.screen_mut(), seq1);
-                }
-            },
-            Some("t1"),
-            Some(1),
-            t0,
-            now_secs.saturating_sub(100),
-        ));
+        assert!(
+            !store
+                .observe_world(
+                    &world,
+                    |addr, cb| {
+                        if addr == "t1" {
+                            cb(scr1.screen_mut(), seq1);
+                        }
+                    },
+                    Some("t1"),
+                    Some(1),
+                    t0,
+                    now_secs.saturating_sub(100),
+                )
+                .changed
+        );
         assert!(store.entries_for("t2").is_empty());
 
         // t2 resumes Working and settles while not yet attached; t1 advances turn.
@@ -1160,34 +1524,42 @@ mod tests {
         );
         world.terminals.get_mut("t2").unwrap().status_word = Some("idle".to_string());
         world.terminals.get_mut("t2").unwrap().turn = 1;
-        assert!(store.observe_world(
-            &world,
-            |addr, cb| {
-                if addr == "t1" {
-                    cb(scr1.screen_mut(), seq1);
-                }
-            },
-            Some("t1"),
-            Some(1),
-            t0 + Duration::from_millis(20),
-            now_secs.saturating_sub(80),
-        ));
+        assert!(
+            store
+                .observe_world(
+                    &world,
+                    |addr, cb| {
+                        if addr == "t1" {
+                            cb(scr1.screen_mut(), seq1);
+                        }
+                    },
+                    Some("t1"),
+                    Some(1),
+                    t0 + Duration::from_millis(20),
+                    now_secs.saturating_sub(80),
+                )
+                .changed
+        );
         assert_eq!(store.entries_for("t2").len(), 1);
         assert!(store.entries_for("t2")[0].anchor_lines.is_empty());
 
         // Switching to t2 attaches scr2 -> hydrates deferred anchor cleanly even after input.
-        assert!(store.observe_world(
-            &world,
-            |addr, cb| match addr {
-                "t1" => cb(scr1.screen_mut(), seq1),
-                "t2" => cb(scr2.screen_mut(), 1),
-                _ => {}
-            },
-            Some("t2"),
-            Some(2),
-            t0 + Duration::from_millis(100),
-            now_secs.saturating_sub(79),
-        ));
+        assert!(
+            store
+                .observe_world(
+                    &world,
+                    |addr, cb| match addr {
+                        "t1" => cb(scr1.screen_mut(), seq1),
+                        "t2" => cb(scr2.screen_mut(), 1),
+                        _ => {}
+                    },
+                    Some("t2"),
+                    Some(2),
+                    t0 + Duration::from_millis(100),
+                    now_secs.saturating_sub(79),
+                )
+                .changed
+        );
         assert_eq!(
             store.entries_for("t2")[0].anchor_lines,
             vec!["Done 2.".to_string()]
@@ -1212,18 +1584,22 @@ mod tests {
         world.terminals.get_mut("t1").unwrap().status_word = Some("idle".to_string());
         world.terminals.get_mut("t1").unwrap().turn = 6;
         let t1_completed = now_secs.saturating_sub(40);
-        assert!(store.observe_world(
-            &world,
-            |addr, cb| {
-                if addr == "t1" {
-                    cb(scr1.screen_mut(), seq1);
-                }
-            },
-            Some("t1"),
-            Some(2),
-            t0 + Duration::from_millis(150),
-            t1_completed,
-        ));
+        assert!(
+            store
+                .observe_world(
+                    &world,
+                    |addr, cb| {
+                        if addr == "t1" {
+                            cb(scr1.screen_mut(), seq1);
+                        }
+                    },
+                    Some("t1"),
+                    Some(2),
+                    t0 + Duration::from_millis(150),
+                    t1_completed,
+                )
+                .changed
+        );
         // Duplicate turn notification within 3s must NOT duplicate entry or overwrite timestamp.
         world.terminals.get_mut("t1").unwrap().status_word = Some("done".to_string());
         let _ = store.observe_world(
@@ -1278,24 +1654,29 @@ mod tests {
         let t1_at = now_secs.saturating_sub(60);
         world.terminals.get_mut("t1").unwrap().status_word = Some("idle".to_string());
         world.terminals.get_mut("t1").unwrap().turn = 1;
-        assert!(store.observe_world(
-            &world,
-            |addr, cb| {
-                if addr == "t1" {
-                    cb(scr.screen_mut(), 1);
-                }
-            },
-            Some("t1"),
-            Some(1),
-            t0,
-            t1_at,
-        ));
+        assert!(
+            store
+                .observe_world(
+                    &world,
+                    |addr, cb| {
+                        if addr == "t1" {
+                            cb(scr.screen_mut(), 1);
+                        }
+                    },
+                    Some("t1"),
+                    Some(1),
+                    t0,
+                    t1_at,
+                )
+                .changed
+        );
         assert_eq!(
             store.entries_for("t1"),
             &[ReplyTimestampEntry {
                 turn: 1,
                 completed_at_secs: t1_at,
                 anchor_lines: vec!["Reply 1.".to_string()],
+                ..Default::default()
             }]
         );
 
@@ -1316,18 +1697,22 @@ mod tests {
         scr.process(b"> Q2\r\nReply 2.\r\n\r\n");
         let t2_at = now_secs.saturating_sub(20);
         world.terminals.get_mut("t1").unwrap().status_word = Some("idle".to_string());
-        assert!(store.observe_world(
-            &world,
-            |addr, cb| {
-                if addr == "t1" {
-                    cb(scr.screen_mut(), 2);
-                }
-            },
-            Some("t1"),
-            Some(2),
-            t0 + Duration::from_millis(100),
-            t2_at,
-        ));
+        assert!(
+            store
+                .observe_world(
+                    &world,
+                    |addr, cb| {
+                        if addr == "t1" {
+                            cb(scr.screen_mut(), 2);
+                        }
+                    },
+                    Some("t1"),
+                    Some(2),
+                    t0 + Duration::from_millis(100),
+                    t2_at,
+                )
+                .changed
+        );
         // Turn 1 must remain completely untouched while Turn 2 is recorded provisionally.
         assert_eq!(
             store.entries_for("t1"),
@@ -1336,29 +1721,35 @@ mod tests {
                     turn: 1,
                     completed_at_secs: t1_at,
                     anchor_lines: vec!["Reply 1.".to_string()],
+                    ..Default::default()
                 },
                 ReplyTimestampEntry {
                     turn: 0,
                     completed_at_secs: t2_at,
                     anchor_lines: vec!["Reply 2.".to_string()],
+                    ..Default::default()
                 },
             ]
         );
 
         // Separate `turn = 2` event arrives next and upgrades the provisional entry cleanly.
         world.terminals.get_mut("t1").unwrap().turn = 2;
-        assert!(store.observe_world(
-            &world,
-            |addr, cb| {
-                if addr == "t1" {
-                    cb(scr.screen_mut(), 2);
-                }
-            },
-            Some("t1"),
-            Some(2),
-            t0 + Duration::from_millis(120),
-            t2_at + 1,
-        ));
+        assert!(
+            store
+                .observe_world(
+                    &world,
+                    |addr, cb| {
+                        if addr == "t1" {
+                            cb(scr.screen_mut(), 2);
+                        }
+                    },
+                    Some("t1"),
+                    Some(2),
+                    t0 + Duration::from_millis(120),
+                    t2_at + 1,
+                )
+                .changed
+        );
         assert_eq!(
             store.entries_for("t1"),
             &[
@@ -1366,11 +1757,13 @@ mod tests {
                     turn: 1,
                     completed_at_secs: t1_at,
                     anchor_lines: vec!["Reply 1.".to_string()],
+                    ..Default::default()
                 },
                 ReplyTimestampEntry {
                     turn: 2,
                     completed_at_secs: t2_at,
                     anchor_lines: vec!["Reply 2.".to_string()],
+                    ..Default::default()
                 },
             ]
         );
@@ -1417,33 +1810,41 @@ mod tests {
 
         world_a.terminals.get_mut("tA").unwrap().status_word = Some("idle".to_string());
         world_a.terminals.get_mut("tA").unwrap().turn = 1;
-        assert!(client_a.observe_world(
-            &world_a,
-            |addr, cb| {
-                if addr == "tA" {
-                    cb(scr_a.screen_mut(), 1);
-                }
-            },
-            Some("tA"),
-            Some(1),
-            t0,
-            now_secs.saturating_sub(20),
-        ));
+        assert!(
+            client_a
+                .observe_world(
+                    &world_a,
+                    |addr, cb| {
+                        if addr == "tA" {
+                            cb(scr_a.screen_mut(), 1);
+                        }
+                    },
+                    Some("tA"),
+                    Some(1),
+                    t0,
+                    now_secs.saturating_sub(20),
+                )
+                .changed
+        );
 
         world_b.terminals.get_mut("tB").unwrap().status_word = Some("idle".to_string());
         world_b.terminals.get_mut("tB").unwrap().turn = 1;
-        assert!(client_b.observe_world(
-            &world_b,
-            |addr, cb| {
-                if addr == "tB" {
-                    cb(scr_b.screen_mut(), 1);
-                }
-            },
-            Some("tB"),
-            Some(1),
-            t0,
-            now_secs.saturating_sub(15),
-        ));
+        assert!(
+            client_b
+                .observe_world(
+                    &world_b,
+                    |addr, cb| {
+                        if addr == "tB" {
+                            cb(scr_b.screen_mut(), 1);
+                        }
+                    },
+                    Some("tB"),
+                    Some(1),
+                    t0,
+                    now_secs.saturating_sub(15),
+                )
+                .changed
+        );
 
         // Two session-scoped clients sharing terminal name "t1" stay isolated.
         let mut sess_work = ReplyTimestampStore::load_from_path_with_session(
@@ -1462,30 +1863,38 @@ mod tests {
         w_work.terminals.get_mut("t1").unwrap().turn = 1;
         w_other.terminals.get_mut("t1").unwrap().status_word = Some("idle".to_string());
         w_other.terminals.get_mut("t1").unwrap().turn = 1;
-        assert!(sess_work.observe_world(
-            &w_work,
-            |addr, cb| {
-                if addr == "t1" {
-                    cb(scr_a.screen_mut(), 1);
-                }
-            },
-            Some("t1"),
-            Some(1),
-            t0,
-            now_secs.saturating_sub(10),
-        ));
-        assert!(sess_other.observe_world(
-            &w_other,
-            |addr, cb| {
-                if addr == "t1" {
-                    cb(scr_b.screen_mut(), 1);
-                }
-            },
-            Some("t1"),
-            Some(1),
-            t0,
-            now_secs.saturating_sub(5),
-        ));
+        assert!(
+            sess_work
+                .observe_world(
+                    &w_work,
+                    |addr, cb| {
+                        if addr == "t1" {
+                            cb(scr_a.screen_mut(), 1);
+                        }
+                    },
+                    Some("t1"),
+                    Some(1),
+                    t0,
+                    now_secs.saturating_sub(10),
+                )
+                .changed
+        );
+        assert!(
+            sess_other
+                .observe_world(
+                    &w_other,
+                    |addr, cb| {
+                        if addr == "t1" {
+                            cb(scr_b.screen_mut(), 1);
+                        }
+                    },
+                    Some("t1"),
+                    Some(1),
+                    t0,
+                    now_secs.saturating_sub(5),
+                )
+                .changed
+        );
 
         #[cfg(unix)]
         {
@@ -1581,7 +1990,7 @@ mod tests {
         world.terminals.get_mut("t2").unwrap().turn = 5;
 
         let t_now = Instant::now();
-        assert!(store.observe_world(
+        let obs = store.observe_world(
             &world,
             |addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| match addr {
                 "t1" => cb(p1.screen_mut(), 1),
@@ -1592,7 +2001,10 @@ mod tests {
             None,
             t_now,
             now,
-        ));
+        );
+        assert!(obs.changed);
+        assert!(obs.completed_addrs.contains(&"t1".to_string()));
+        assert!(obs.completed_addrs.contains(&"t2".to_string()));
 
         // Live provisional completion at turn == 0 matches turn == 0.
         let t1_turn0 = world.terminals["t1"].clone();
@@ -1622,6 +2034,288 @@ mod tests {
         t2_turn6.turn = 6;
         assert!(reloaded.latest_for_current_turn("t2", &t2_turn6).is_none());
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn seed_from_world_uses_status_ms_without_overwriting_existing_turns_and_captures_anchors() {
+        let now_secs = crate::usage::now_unix_secs();
+        let seed_secs = now_secs.saturating_sub(120);
+        let cached_secs = now_secs.saturating_sub(300);
+
+        let mut world = World::default();
+        world.terminals.insert(
+            "t_seeded".to_string(),
+            TerminalInfo {
+                address: "t_seeded".to_string(),
+                status_app: Some("antigravity".to_string()),
+                status_word: Some("done".to_string()),
+                status_ms: Some(seed_secs * 1000),
+                turn: 4,
+                ..Default::default()
+            },
+        );
+        world.terminals.insert(
+            "t_cached".to_string(),
+            TerminalInfo {
+                address: "t_cached".to_string(),
+                status_app: Some("codex".to_string()),
+                status_word: Some("idle".to_string()),
+                status_ms: Some(seed_secs * 1000),
+                turn: 2,
+                ..Default::default()
+            },
+        );
+        world.terminals.insert(
+            "t_working".to_string(),
+            TerminalInfo {
+                address: "t_working".to_string(),
+                status_app: Some("codex".to_string()),
+                status_word: Some("working".to_string()),
+                status_ms: Some(seed_secs * 1000),
+                turn: 3,
+                ..Default::default()
+            },
+        );
+
+        let mut store = ReplyTimestampStore::load_from_path(None);
+        store.entries.insert(
+            "t_cached".to_string(),
+            vec![ReplyTimestampEntry {
+                turn: 2,
+                completed_at_secs: cached_secs,
+                anchor_lines: vec!["Cached answer.".to_string()],
+                context_tokens: Some(42_000),
+                context_window: None,
+            }],
+        );
+
+        store.seed_from_world(&world);
+        assert_eq!(store.entries_for("t_seeded").len(), 1);
+        assert_eq!(store.entries_for("t_seeded")[0].turn, 4);
+        assert_eq!(
+            store.entries_for("t_seeded")[0].completed_at_secs,
+            seed_secs
+        );
+        assert!(store.entries_for("t_seeded")[0].anchor_lines.is_empty());
+        // Existing turn == 2 entry must NOT be overwritten
+        assert_eq!(
+            store.entries_for("t_cached")[0].completed_at_secs,
+            cached_secs
+        );
+        // Working terminal must NOT be seeded
+        assert!(store.entries_for("t_working").is_empty());
+
+        // Once t_seeded attaches its screen, pending_anchors hydrates anchor_lines cleanly
+        let mut scr = vt100::Parser::new(nz(8), nz(60), 0);
+        scr.process(b"> Question\r\nSeeded screen answer.\r\n\r\n");
+        let obs = store.observe_world(
+            &world,
+            |addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| {
+                if addr == "t_seeded" {
+                    cb(scr.screen_mut(), 1);
+                }
+            },
+            Some("t_seeded"),
+            None,
+            Instant::now(),
+            now_secs,
+        );
+        assert!(obs.changed);
+        assert_eq!(
+            store.entries_for("t_seeded")[0].anchor_lines,
+            vec!["Seeded screen answer.".to_string()]
+        );
+    }
+
+    #[test]
+    fn cjk_cross_width_reflow_and_live_tail_fallback_overlays_work_cleanly() {
+        let base_secs = 1_700_000_000u64;
+        // 1. Wide -> Narrow reflow: anchor recorded at 200 cols splits across 2 CJK lines at 86 cols
+        let wide_line =
+            "這是一段跨越視窗寬度重新折行的中文回答內容，用於驗證寬窄切換不會遺失定位點。"
+                .to_string();
+        assert!(match_anchor_tail(
+            &[
+                "這是一段跨越視窗寬度重新折行的中文回答內容，".to_string(),
+                "用於驗證寬窄切換不會遺失定位點。".to_string(),
+            ],
+            std::slice::from_ref(&wide_line),
+        ));
+
+        // Narrow -> Wide reflow: 2 CJK anchor lines recorded at 86 cols merge into 1 line at 200 cols
+        let narrow_anchors = vec![
+            "這是一段跨越視窗寬度重新折行的中文回答內容，".to_string(),
+            "用於驗證寬窄切換不會遺失定位點。".to_string(),
+        ];
+        assert!(match_anchor_tail(
+            std::slice::from_ref(&wide_line),
+            &narrow_anchors
+        ));
+
+        let mut narrow_scr = vt100::Parser::new(nz(10), nz(48), 0);
+        narrow_scr.process("> 提問\r\n這是一段跨越視窗寬度重新折行的中文回答內容，\r\n用於驗證寬窄切換不會遺失定位點。\r\n\r\n".as_bytes());
+        let wide_entries = vec![ReplyTimestampEntry {
+            turn: 1,
+            completed_at_secs: base_secs,
+            anchor_lines: vec![wide_line],
+            ..Default::default()
+        }];
+        let ov_reflow = compute_vt_timestamp_overlays(
+            narrow_scr.screen(),
+            0,
+            10,
+            48,
+            0,
+            &wide_entries,
+            false,
+            base_secs + 60,
+            0,
+        )
+        .expect("reflowed CJK line should still match without tail fallback");
+        assert!(ov_reflow[3].is_some());
+
+        // 2. Live tail fallback places ONLY when allow_tail_fallback == true and screen ends with reply
+        let mut fallback_scr = vt100::Parser::new(nz(8), nz(50), 0);
+        fallback_scr.process(b"> Q\r\nWrapped differently after resize.\r\n\r\n\xe2\x9d\xaf \r\n");
+        let unmatched = vec![ReplyTimestampEntry {
+            turn: 2,
+            completed_at_secs: base_secs,
+            anchor_lines: vec!["completely-different-line".to_string()],
+            context_tokens: Some(154_000),
+            ..Default::default()
+        }];
+        assert!(compute_vt_timestamp_overlays(
+            fallback_scr.screen(),
+            0,
+            8,
+            50,
+            0,
+            &unmatched,
+            false,
+            base_secs + 60,
+            0,
+        )
+        .is_none());
+        let ov_fb = compute_vt_timestamp_overlays(
+            fallback_scr.screen(),
+            0,
+            8,
+            50,
+            0,
+            &unmatched,
+            true,
+            base_secs + 60,
+            0,
+        )
+        .expect("tail fallback places settled current reply");
+        assert!(ov_fb[2]
+            .as_ref()
+            .is_some_and(|o| o.text.contains("ctx 154k")));
+
+        // Screen ending in an unanswered user prompt must NOT receive tail fallback
+        let mut prompt_scr = vt100::Parser::new(nz(8), nz(50), 0);
+        prompt_scr.process(b"> Q1\r\nOld answer.\r\n\r\n> Unanswered follow-up?\r\n");
+        assert!(compute_vt_timestamp_overlays(
+            prompt_scr.screen(),
+            0,
+            8,
+            50,
+            0,
+            &unmatched,
+            true,
+            base_secs + 60,
+            0,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn formats_context_usage_candidates_and_persists_current_turn_context() {
+        let base_secs = 1_709_222_700u64;
+        assert_eq!(format_context_usage(154_000, None), "ctx 154k");
+        assert_eq!(
+            format_context_usage(22_431, Some(475_000)),
+            "ctx 22k/475k (5%)"
+        );
+        assert_eq!(
+            format_context_usage_compact(22_431, Some(475_000)),
+            "ctx 22k/475k"
+        );
+
+        let entry_with_win = ReplyTimestampEntry {
+            turn: 3,
+            completed_at_secs: base_secs,
+            anchor_lines: vec!["Done.".to_string()],
+            context_tokens: Some(22_431),
+            context_window: Some(475_000),
+        };
+        assert_eq!(
+            format_reply_meta_full(&entry_with_win, base_secs + 60, 0),
+            "16:05 · ctx 22k/475k (5%)"
+        );
+        assert_eq!(
+            format_reply_meta_for_width(&entry_with_win, base_secs + 60, 0, 26),
+            "16:05 · ctx 22k/475k (5%)"
+        );
+        assert_eq!(
+            format_reply_meta_for_width(&entry_with_win, base_secs + 60, 0, 20),
+            "16:05 · ctx 22k/475k"
+        );
+        assert_eq!(
+            format_reply_meta_for_width(&entry_with_win, base_secs + 60, 0, 15),
+            "16:05 · ctx 22k"
+        );
+        assert_eq!(
+            format_reply_meta_for_width(&entry_with_win, base_secs + 86_400, 0, 6),
+            "16:05"
+        );
+
+        let candidates =
+            build_bottom_bar_reply_candidates(Some(&entry_with_win), None, base_secs + 86_400, 0);
+        assert_eq!(
+            candidates,
+            vec![
+                "02-29 16:05 · ctx 22k/475k (5%)".to_string(),
+                "02-29 16:05 · ctx 22k/475k".to_string(),
+                "02-29 16:05 · ctx 22k".to_string(),
+                "16:05 · ctx 22k".to_string(),
+                "02-29 16:05".to_string(),
+                "16:05".to_string(),
+            ]
+        );
+
+        let now = crate::usage::now_unix_secs();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("herdr-tui-ctx-store-{nanos}"));
+        let cache_path = tmp_dir.join("reply-timestamps.json");
+        let mut world = World::default();
+        let info = TerminalInfo {
+            address: "t1".to_string(),
+            status_app: Some("codex".to_string()),
+            status_word: Some("done".to_string()),
+            status_ms: Some(now.saturating_sub(15) * 1000),
+            turn: 3,
+            ..Default::default()
+        };
+        world.terminals.insert("t1".to_string(), info.clone());
+        let mut store = ReplyTimestampStore::load_from_path(Some(cache_path.clone()));
+        store.seed_from_world(&world);
+        assert!(store.update_latest_context_for_current_turn(
+            "t1",
+            &info,
+            crate::usage::ContextUsage {
+                tokens: 154_000,
+                window: Some(475_000),
+            },
+            now,
+        ));
+        let reloaded = ReplyTimestampStore::load_from_path(Some(cache_path));
+        assert_eq!(reloaded.entries_for("t1")[0].context_tokens, Some(154_000));
+        assert_eq!(reloaded.entries_for("t1")[0].context_window, Some(475_000));
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -53,6 +53,7 @@ pub struct TerminalInfo {
     pub status_word: Option<String>,
     pub status_app: Option<String>,
     pub status_msg: Option<String>,
+    pub status_ms: Option<u64>,
     pub turn: u64,
     pub seen_turn: Option<u64>,
     pub pinned: bool,
@@ -199,6 +200,10 @@ impl TerminalInfo {
             .and_then(|s| s.get("msg"))
             .and_then(Value::as_str)
             .map(String::from);
+        let status_ms = v
+            .get("status_ms")
+            .and_then(Value::as_u64)
+            .filter(|&ms| ms > 0);
         let turn = v.get("turn").and_then(Value::as_u64).unwrap_or(0);
         let seen_turn = v
             .get("labels")
@@ -234,6 +239,7 @@ impl TerminalInfo {
             status_word,
             status_app,
             status_msg,
+            status_ms,
             turn,
             seen_turn,
             pinned,
@@ -705,7 +711,8 @@ impl World {
                         if data.is_null() || data.get("status").is_some_and(Value::is_null) {
                             let changed = info.status_word.take().is_some()
                                 | info.status_app.take().is_some()
-                                | info.status_msg.take().is_some();
+                                | info.status_msg.take().is_some()
+                                | info.status_ms.take().is_some();
                             if changed {
                                 EventDisposition::AppliedInPlace
                             } else {
@@ -728,9 +735,20 @@ impl World {
                                     st_obj.get("app").and_then(Value::as_str).map(String::from);
                                 let new_msg =
                                     st_obj.get("msg").and_then(Value::as_str).map(String::from);
+                                let event_status_ms = data
+                                    .get("status_ms")
+                                    .or_else(|| st_obj.get("status_ms"))
+                                    .and_then(Value::as_u64)
+                                    .filter(|&ms| ms > 0);
                                 let mut changed = false;
                                 if info.status_word != new_word {
                                     info.status_word = new_word;
+                                    info.status_ms = event_status_ms;
+                                    changed = true;
+                                } else if event_status_ms.is_some()
+                                    && info.status_ms != event_status_ms
+                                {
+                                    info.status_ms = event_status_ms;
                                     changed = true;
                                 }
                                 if info.status_app != new_app {
@@ -2112,5 +2130,76 @@ mod tests {
             world.apply_core_event(&unknown_ev),
             EventDisposition::NeedsTerminalRefresh
         );
+    }
+
+    #[test]
+    fn terminal_info_parses_status_ms_and_applies_status_event_updates() {
+        let mut parsed = TerminalInfo::from_json(&json!({
+            "address": "t1",
+            "state": "live",
+            "status": { "app": "antigravity", "state": "done" },
+            "status_ms": 1_796_103_640_344u64,
+            "turn": 11
+        }))
+        .unwrap();
+        assert_eq!(parsed.status_ms, Some(1_796_103_640_344));
+
+        // Zero status_ms is normalized to None
+        let zero_ms = TerminalInfo::from_json(&json!({
+            "address": "t2",
+            "state": "live",
+            "status_ms": 0
+        }))
+        .unwrap();
+        assert_eq!(zero_ms.status_ms, None);
+
+        let mut world = World::default();
+        world.terminals.insert("t1".to_string(), parsed.clone());
+
+        // Transitioning to a new status_word without `status_ms` clears stale timestamp
+        let ev_working = json!({
+            "params": {
+                "type": "status",
+                "terminal": "t1",
+                "data": { "status": { "app": "antigravity", "state": "working" } }
+            }
+        });
+        assert_eq!(
+            world.apply_core_event(&ev_working),
+            EventDisposition::AppliedInPlace
+        );
+        assert_eq!(world.terminals["t1"].status_ms, None);
+
+        // Status event carrying updated `status_ms` populates it in-place
+        let ev_done = json!({
+            "params": {
+                "type": "status",
+                "terminal": "t1",
+                "data": {
+                    "status": { "app": "antigravity", "state": "done" },
+                    "status_ms": 1_796_103_900_000u64
+                }
+            }
+        });
+        assert_eq!(
+            world.apply_core_event(&ev_done),
+            EventDisposition::AppliedInPlace
+        );
+        assert_eq!(world.terminals["t1"].status_ms, Some(1_796_103_900_000));
+
+        // Clearing status (`status: null`) clears `status_ms` too
+        parsed.status_ms = Some(1_796_103_900_000);
+        let ev_clear = json!({
+            "params": {
+                "type": "status",
+                "terminal": "t1",
+                "data": { "status": null }
+            }
+        });
+        assert_eq!(
+            world.apply_core_event(&ev_clear),
+            EventDisposition::AppliedInPlace
+        );
+        assert_eq!(world.terminals["t1"].status_ms, None);
     }
 }
