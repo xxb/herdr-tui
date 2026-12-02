@@ -407,6 +407,95 @@ fn substantive_cross_terminal_width(raw: &str) -> usize {
     strip_optional_box_edges(raw.trim()).width()
 }
 
+fn narrow_to_wide_reflow_matches(s_last: &str, a0: &str, a1: &str, w0: usize, w1: usize) -> bool {
+    let s_unb = strip_optional_box_edges(s_last.trim());
+    let a0_unb = strip_optional_box_edges(a0.trim());
+    let a1_unb = strip_optional_box_edges(a1.trim());
+    if s_unb.is_empty()
+        || a0_unb.is_empty()
+        || a1_unb.is_empty()
+        || a0_unb.chars().count() + a1_unb.chars().count() < 16
+        || s_unb.len() <= a1_unb.len()
+        || !s_unb.ends_with(a1_unb)
+        || substantive_cross_terminal_width(s_last) < CROSS_TERMINAL_MIN_SUBSTANTIVE_WIDTH
+    {
+        return false;
+    }
+    let before_a1 = &s_unb[..s_unb.len() - a1_unb.len()];
+    let mut prefixes = Vec::with_capacity(2);
+    if let Some(p) = before_a1.strip_suffix(' ') {
+        prefixes.push(p);
+    }
+    prefixes.push(before_a1);
+    prefixes.into_iter().any(|prefix| {
+        if prefix.is_empty() {
+            return false;
+        }
+        let matched_a0_w = if prefix == a0_unb || prefix.ends_with(a0_unb) {
+            w0
+        } else if s_unb.chars().count() == MAX_ANCHOR_CHARS && a0_unb.ends_with(prefix) {
+            if w0 == 0 {
+                0
+            } else {
+                prefix.width().min(w0)
+            }
+        } else {
+            return false;
+        };
+        matched_a0_w.saturating_add(w1) >= CROSS_TERMINAL_MIN_SUBSTANTIVE_WIDTH
+    })
+}
+
+fn wide_to_narrow_reflow_matches(
+    s0: &str,
+    s1: &str,
+    anchor: &str,
+    anchor_w: usize,
+    min_width: usize,
+) -> bool {
+    if anchor_w < min_width || anchor.chars().count() < 16 {
+        return false;
+    }
+    let s0_unb = strip_optional_box_edges(s0.trim());
+    let s1_unb = strip_optional_box_edges(s1.trim());
+    let a_unb = strip_optional_box_edges(anchor.trim());
+    if s0_unb.is_empty()
+        || s1_unb.is_empty()
+        || s1_unb.len() >= a_unb.len()
+        || !a_unb.ends_with(s1_unb)
+    {
+        return false;
+    }
+    let before_s1 = &a_unb[..a_unb.len() - s1_unb.len()];
+    let mut prefixes = Vec::with_capacity(2);
+    if let Some(p) = before_s1.strip_suffix(' ') {
+        prefixes.push(p);
+    }
+    prefixes.push(before_s1);
+    let w_s0 = substantive_cross_terminal_width(s0);
+    let w_s1 = substantive_cross_terminal_width(s1);
+    prefixes.into_iter().any(|a_prefix| {
+        if a_prefix.is_empty() {
+            return false;
+        }
+        let matched_s0_w = if s0_unb == a_prefix || a_prefix.ends_with(s0_unb) {
+            w_s0
+        } else if a_unb.chars().count() == MAX_ANCHOR_CHARS
+            && s0_unb.ends_with(a_prefix)
+            && a_prefix.width() >= 4
+        {
+            if w_s0 == 0 {
+                0
+            } else {
+                a_prefix.width()
+            }
+        } else {
+            return false;
+        };
+        matched_s0_w.saturating_add(w_s1).min(anchor_w) >= min_width
+    })
+}
+
 pub(crate) fn cross_terminal_anchor_match(screen_tail: &[String], anchor_lines: &[String]) -> bool {
     if screen_tail.is_empty()
         || anchor_lines.is_empty()
@@ -437,41 +526,28 @@ pub(crate) fn cross_terminal_anchor_match(screen_tail: &[String], anchor_lines: 
 
         // Narrow -> wide reflow (two anchored lines merged onto one screen line)
         let s_last = &screen_tail[s_len - 1];
-        let joined_eff_w = substantive_cross_terminal_width(s_last).min(w0.saturating_add(w1));
-        if joined_eff_w >= CROSS_TERMINAL_MIN_SUBSTANTIVE_WIDTH {
-            for joined in [format!("{a0} {a1}"), format!("{a0}{a1}")] {
-                if joined.chars().count() >= 16 && line_matches_anchor(s_last, &joined) {
-                    return true;
-                }
-            }
+        if narrow_to_wide_reflow_matches(s_last, a0, a1, w0, w1) {
+            return true;
         }
 
         // Wide -> narrow reflow (`a1` split across two screen lines)
-        if s_len >= 2 && w1 >= CROSS_TERMINAL_MIN_SUBSTANTIVE_WIDTH && a1.chars().count() >= 16 {
-            let s0 = &screen_tail[s_len - 2];
-            let s1 = &screen_tail[s_len - 1];
-            let eff_w = substantive_cross_terminal_width(s0)
-                .saturating_add(substantive_cross_terminal_width(s1))
-                .min(w1);
-            if eff_w >= CROSS_TERMINAL_MIN_SUBSTANTIVE_WIDTH
-                && [format!("{s0} {s1}"), format!("{s0}{s1}")]
-                    .iter()
-                    .any(|joined| line_matches_anchor(joined, a1))
-            {
-                return true;
-            }
-        }
-
-        // Single-line screen matching a sufficiently long substantive `a1`
-        if s_len == 1
-            && line_matches_anchor(&screen_tail[0], a1)
-            && substantive_cross_terminal_width(&screen_tail[0]).min(w1)
-                >= CROSS_TERMINAL_MIN_SINGLE_LINE_FROM_PAIR_WIDTH
+        if s_len >= 2
+            && wide_to_narrow_reflow_matches(
+                &screen_tail[s_len - 2],
+                &screen_tail[s_len - 1],
+                a1,
+                w1,
+                CROSS_TERMINAL_MIN_SINGLE_LINE_FROM_PAIR_WIDTH,
+            )
         {
             return true;
         }
 
-        false
+        // Single-line screen matching a sufficiently long substantive `a1`
+        s_len == 1
+            && line_matches_anchor(&screen_tail[0], a1)
+            && substantive_cross_terminal_width(&screen_tail[0]).min(w1)
+                >= CROSS_TERMINAL_MIN_SINGLE_LINE_FROM_PAIR_WIDTH
     } else {
         let a0 = &anchor_lines[0];
         let w0 = substantive_cross_terminal_width(a0);
@@ -485,21 +561,14 @@ pub(crate) fn cross_terminal_anchor_match(screen_tail: &[String], anchor_lines: 
         {
             return true;
         }
-        if s_len >= 2 && a0.chars().count() >= 16 {
-            let s0 = &screen_tail[s_len - 2];
-            let s1 = &screen_tail[s_len - 1];
-            let eff_w = substantive_cross_terminal_width(s0)
-                .saturating_add(substantive_cross_terminal_width(s1))
-                .min(w0);
-            if eff_w >= CROSS_TERMINAL_MIN_SUBSTANTIVE_WIDTH
-                && [format!("{s0} {s1}"), format!("{s0}{s1}")]
-                    .iter()
-                    .any(|joined| line_matches_anchor(joined, a0))
-            {
-                return true;
-            }
-        }
-        false
+        s_len >= 2
+            && wide_to_narrow_reflow_matches(
+                &screen_tail[s_len - 2],
+                &screen_tail[s_len - 1],
+                a0,
+                w0,
+                CROSS_TERMINAL_MIN_SUBSTANTIVE_WIDTH,
+            )
     }
 }
 
@@ -1100,33 +1169,39 @@ impl ReplyTimestampStore {
             return None;
         }
         let own_key = self.cache_key(addr);
-        let mut best: Option<(&str, &ReplyTimestampEntry)> = None;
+        let mut matched_entry: Option<&ReplyTimestampEntry> = None;
         for (key, list) in &self.entries {
             if key == &own_key || !self.key_matches_session_scope(key) {
                 continue;
             }
+            let mut terminal_best: Option<&ReplyTimestampEntry> = None;
             for entry in list {
                 if cross_terminal_anchor_match(screen_tail, &entry.anchor_lines) {
-                    let replace = best.is_none_or(|(best_key, best_entry)| {
+                    let replace = terminal_best.is_none_or(|best_entry| {
                         (
                             entry.completed_at_secs,
                             entry.turn,
                             entry.context_tokens.is_some(),
-                            key.as_str(),
                         ) > (
                             best_entry.completed_at_secs,
                             best_entry.turn,
                             best_entry.context_tokens.is_some(),
-                            best_key,
                         )
                     });
                     if replace {
-                        best = Some((key.as_str(), entry));
+                        terminal_best = Some(entry);
                     }
                 }
             }
+            if let Some(entry) = terminal_best {
+                // Fail closed when two or more distinct source terminals match the visible tail.
+                if matched_entry.is_some() {
+                    return None;
+                }
+                matched_entry = Some(entry);
+            }
         }
-        best.map(|(_, entry)| entry.clone())
+        matched_entry.cloned()
     }
 
     fn maybe_seed_settled_terminal(
@@ -1214,7 +1289,21 @@ impl ReplyTimestampStore {
             return false;
         }
         let key = self.cache_key(addr);
-        let Some(last) = self.entries.get_mut(&key).and_then(|v| v.last_mut()) else {
+        if let Some(last) = self.entries.get_mut(&key).and_then(|v| v.last_mut()) {
+            if last.context_tokens == Some(ctx.tokens) && last.context_window == ctx.window {
+                return false;
+            }
+            last.context_tokens = Some(ctx.tokens);
+            last.context_window = ctx.window;
+            self.prune(now_secs);
+            self.save_to_disk(now_secs);
+            return true;
+        }
+        let Some(last) = self
+            .resumed_entries
+            .get_mut(addr)
+            .and_then(|v| v.last_mut())
+        else {
             return false;
         };
         if last.context_tokens == Some(ctx.tokens) && last.context_window == ctx.window {
@@ -1222,8 +1311,6 @@ impl ReplyTimestampStore {
         }
         last.context_tokens = Some(ctx.tokens);
         last.context_window = ctx.window;
-        self.prune(now_secs);
-        self.save_to_disk(now_secs);
         true
     }
 
@@ -1514,6 +1601,16 @@ impl ReplyTimestampStore {
                         if let Some(mut matched) = self.find_resumed_entry_for_tail(addr, &tail) {
                             matched.turn = 0;
                             matched.anchor_lines = tail;
+                            if let Some(prev) =
+                                self.resumed_entries.get(addr).and_then(|v| v.last())
+                            {
+                                if prev.completed_at_secs == matched.completed_at_secs
+                                    && prev.context_tokens.is_some()
+                                {
+                                    matched.context_tokens = prev.context_tokens;
+                                    matched.context_window = prev.context_window;
+                                }
+                            }
                             let new_list = vec![matched];
                             if self.resumed_entries.get(addr) != Some(&new_list) {
                                 self.resumed_entries.insert(addr.clone(), new_list);
@@ -3458,6 +3555,308 @@ mod tests {
         );
         assert!(obs_exit.changed);
         assert!(store.entries_for("t_exit").is_empty());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cross_terminal_reflow_requires_both_parts_and_rejects_ambiguous_sources() {
+        // 1. Narrow -> wide reflow bypass rejection: `All tests passed.` (17 cols) must NOT match
+        // a 2-line anchor whose first line differs or is missing.
+        let pair_short_tail = vec![
+            "Refactored auth handler.".to_string(),
+            "All tests passed.".to_string(),
+        ];
+        assert!(!cross_terminal_anchor_match(
+            &[
+                "Fixed database timeout.".to_string(),
+                "All tests passed.".to_string(),
+            ],
+            &pair_short_tail
+        ));
+        assert!(!cross_terminal_anchor_match(
+            &["All tests passed.".to_string()],
+            &pair_short_tail
+        ));
+
+        // True narrow -> wide reflow matches when BOTH lines participate.
+        assert!(cross_terminal_anchor_match(
+            &["Part one of the final summary, and part two of the summary.".to_string()],
+            &[
+                "Part one of the final summary,".to_string(),
+                "and part two of the summary.".to_string(),
+            ]
+        ));
+
+        // 2. Wide -> narrow reflow bypass rejection: contradictory `s0` with full `a1` must NOT match.
+        let pair_long_tail = vec![
+            "Refactored auth handler.".to_string(),
+            "All tests passed cleanly with zero warnings.".to_string(),
+        ];
+        assert!(!cross_terminal_anchor_match(
+            &[
+                "Completely different previous line.".to_string(),
+                "All tests passed cleanly with zero warnings.".to_string(),
+            ],
+            &pair_long_tail
+        ));
+        // Short `a1` (< 24 cols) split across 2 narrow lines must NOT bypass the 24-col guard.
+        assert!(!cross_terminal_anchor_match(
+            &["All tests".to_string(), "passed.".to_string()],
+            &pair_short_tail
+        ));
+        // Long `a1` (>= 24 cols) genuinely split across 2 narrow lines DOES match.
+        assert!(cross_terminal_anchor_match(
+            &[
+                "All tests passed cleanly".to_string(),
+                "with zero warnings.".to_string(),
+            ],
+            &pair_long_tail
+        ));
+
+        // 3. Cross-terminal ambiguity fail-closed: two distinct source terminals with identical tail -> None.
+        let now = crate::usage::now_unix_secs();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "herdr-tui-cross-ambiguous-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let cache_path = tmp_dir.join("reply-timestamps.json");
+
+        let shared_tail = vec![
+            "Completed deployment verification across staging nodes.".to_string(),
+            "All health checks returned nominal status.".to_string(),
+        ];
+        let raw_json = serde_json::json!({
+            "terminals": {
+                "t_src_a": [{
+                    "turn": 4,
+                    "completed_at_secs": now.saturating_sub(3_600),
+                    "anchor_lines": shared_tail,
+                    "context_tokens": 120_000
+                }],
+                "t_src_b": [{
+                    "turn": 9,
+                    "completed_at_secs": now.saturating_sub(600),
+                    "anchor_lines": shared_tail,
+                    "context_tokens": 240_000
+                }],
+                "t_single": [
+                    {
+                        "turn": 1,
+                        "completed_at_secs": now.saturating_sub(1_200),
+                        "anchor_lines": [
+                            "Unique single-terminal summary verified cleanly.",
+                            "Ready for final review."
+                        ],
+                        "context_tokens": 50_000
+                    },
+                    {
+                        "turn": 2,
+                        "completed_at_secs": now.saturating_sub(300),
+                        "anchor_lines": [
+                            "Unique single-terminal summary verified cleanly.",
+                            "Ready for final review."
+                        ],
+                        "context_tokens": 95_000
+                    }
+                ]
+            }
+        });
+        fs::write(&cache_path, serde_json::to_string(&raw_json).unwrap()).unwrap();
+
+        let mut store = ReplyTimestampStore::load_from_path(Some(cache_path));
+        let mut world = World::default();
+        let info = TerminalInfo {
+            address: "t_new".to_string(),
+            status_app: Some("antigravity".to_string()),
+            status_word: Some("idle".to_string()),
+            turn: 0,
+            ..Default::default()
+        };
+        world.terminals.insert("t_new".to_string(), info.clone());
+        store.seed_from_world(&world);
+
+        let mut scr_ambig = vt100::Parser::new(nz(8), nz(80), 0);
+        scr_ambig.process(
+            b"Completed deployment verification across staging nodes.\r\nAll health checks returned nominal status.\r\n\r\n",
+        );
+        let obs_ambig = store.observe_world(
+            &world,
+            |addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| {
+                if addr == "t_new" {
+                    cb(scr_ambig.screen_mut(), 1);
+                }
+            },
+            Some("t_new"),
+            None,
+            Instant::now(),
+            now,
+        );
+        assert!(!obs_ambig.changed);
+        assert!(store.entries_for("t_new").is_empty());
+        assert!(store.latest_for_current_turn("t_new", &info).is_none());
+
+        // Single source terminal with two matching turns still resolves unambiguously to latest turn.
+        let mut scr_single = vt100::Parser::new(nz(8), nz(80), 0);
+        scr_single.process(
+            b"Unique single-terminal summary verified cleanly.\r\nReady for final review.\r\n\r\n",
+        );
+        let obs_single = store.observe_world(
+            &world,
+            |addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| {
+                if addr == "t_new" {
+                    cb(scr_single.screen_mut(), 2);
+                }
+            },
+            Some("t_new"),
+            None,
+            Instant::now(),
+            now,
+        );
+        assert!(obs_single.changed);
+        assert_eq!(store.entries_for("t_new").len(), 1);
+        assert_eq!(
+            store.entries_for("t_new")[0].completed_at_secs,
+            now.saturating_sub(300)
+        );
+        assert_eq!(store.entries_for("t_new")[0].context_tokens, Some(95_000));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn update_latest_context_mirrors_into_resumed_entries_in_memory_only() {
+        let now = crate::usage::now_unix_secs();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "herdr-tui-cross-ctx-update-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let cache_path = tmp_dir.join("reply-timestamps.json");
+
+        let ts1 = now.saturating_sub(1_800);
+        let ts2 = now.saturating_sub(600);
+        let raw_json = serde_json::json!({
+            "terminals": {
+                "t_old1": [{
+                    "turn": 3,
+                    "completed_at_secs": ts1,
+                    "anchor_lines": ["First resumed conversation finished all benchmarks cleanly."],
+                    "context_tokens": 110_000
+                }],
+                "t_old2": [{
+                    "turn": 5,
+                    "completed_at_secs": ts2,
+                    "anchor_lines": ["Second resumed conversation deployed to production smoothly."],
+                    "context_tokens": 220_000
+                }]
+            }
+        });
+        fs::write(&cache_path, serde_json::to_string(&raw_json).unwrap()).unwrap();
+
+        let mut store = ReplyTimestampStore::load_from_path(Some(cache_path.clone()));
+        let mut world = World::default();
+        let info = TerminalInfo {
+            address: "t_new".to_string(),
+            status_app: Some("antigravity".to_string()),
+            status_word: Some("idle".to_string()),
+            turn: 0,
+            ..Default::default()
+        };
+        world.terminals.insert("t_new".to_string(), info.clone());
+        store.seed_from_world(&world);
+
+        let mut scr1 = vt100::Parser::new(nz(8), nz(80), 0);
+        scr1.process(b"First resumed conversation finished all benchmarks cleanly.\r\n\r\n");
+        let obs1 = store.observe_world(
+            &world,
+            |addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| {
+                if addr == "t_new" {
+                    cb(scr1.screen_mut(), 1);
+                }
+            },
+            Some("t_new"),
+            None,
+            Instant::now(),
+            now,
+        );
+        assert!(obs1.changed);
+
+        // Live context update mirrors into `resumed_entries` and returns true once.
+        let updated_ctx = crate::usage::ContextUsage {
+            tokens: 512_000,
+            window: Some(1_000_000),
+        };
+        assert!(store.update_latest_context_for_current_turn("t_new", &info, updated_ctx, now));
+        assert!(!store.update_latest_context_for_current_turn("t_new", &info, updated_ctx, now));
+        assert_eq!(store.entries_for("t_new")[0].context_tokens, Some(512_000));
+        assert_eq!(
+            store.entries_for("t_new")[0].context_window,
+            Some(1_000_000)
+        );
+        let latest = store.latest_for_current_turn("t_new", &info).unwrap();
+        assert_eq!(latest.context_tokens, Some(512_000));
+        assert_eq!(latest.context_window, Some(1_000_000));
+
+        // Subsequent `vt_seq` rescan of the same resumed reply preserves updated live context.
+        let obs_rescan = store.observe_world(
+            &world,
+            |addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| {
+                if addr == "t_new" {
+                    cb(scr1.screen_mut(), 2);
+                }
+            },
+            Some("t_new"),
+            None,
+            Instant::now(),
+            now,
+        );
+        assert!(!obs_rescan.changed);
+        assert_eq!(store.entries_for("t_new")[0].context_tokens, Some(512_000));
+        assert_eq!(
+            store.entries_for("t_new")[0].context_window,
+            Some(1_000_000)
+        );
+
+        // Switching to a different resumed conversation replaces with the new conversation's metadata.
+        let mut scr2 = vt100::Parser::new(nz(8), nz(80), 0);
+        scr2.process(b"Second resumed conversation deployed to production smoothly.\r\n\r\n");
+        let obs2 = store.observe_world(
+            &world,
+            |addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| {
+                if addr == "t_new" {
+                    cb(scr2.screen_mut(), 3);
+                }
+            },
+            Some("t_new"),
+            None,
+            Instant::now(),
+            now,
+        );
+        assert!(obs2.changed);
+        assert_eq!(store.entries_for("t_new")[0].completed_at_secs, ts2);
+        assert_eq!(store.entries_for("t_new")[0].context_tokens, Some(220_000));
+        assert_eq!(store.entries_for("t_new")[0].context_window, None);
+
+        // Disk cache remains untouched (`t_new` is never persisted).
+        let disk_text = fs::read_to_string(&cache_path).unwrap();
+        let disk_json: serde_json::Value = serde_json::from_str(&disk_text).unwrap();
+        let disk_terms = disk_json
+            .get("terminals")
+            .and_then(|v| v.as_object())
+            .unwrap();
+        assert!(!disk_terms.contains_key("t_new"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
