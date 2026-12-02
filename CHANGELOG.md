@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.0](https://github.com/xxb/herdr-tui/compare/v0.17.1...v0.18.0) (2026-12-02)
+
+
+### Features
+
+* **ui:** add live compact process mode for agent tabs (Fixes [#127](https://github.com/xxb/herdr-tui/issues/127)) ([#128](https://github.com/xxb/herdr-tui/issues/128)) ([cb05a07](https://github.com/xxb/herdr-tui/commit/cb05a07b495ab3c7e441f22af8f5305066e2a49c))
+
 ## [0.17.1](https://github.com/xxb/herdr-tui/compare/v0.17.0...v0.17.1) (2026-12-01)
 
 
