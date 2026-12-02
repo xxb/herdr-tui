@@ -369,12 +369,12 @@ pub(crate) fn match_anchor_tail(candidate_lines: &[String], anchor_lines: &[Stri
 }
 
 #[derive(Clone, Debug)]
-struct ScreenLogicalLine {
-    raw: String,
-    norm: String,
-    end_row: u16,
-    indent: u16,
-    is_blank: bool,
+pub(crate) struct ScreenLogicalLine {
+    pub raw: String,
+    pub norm: String,
+    pub end_row: u16,
+    pub indent: u16,
+    pub is_blank: bool,
 }
 
 fn extract_screen_logical_lines(
@@ -488,12 +488,14 @@ impl Drop for ScrollbackRestoreGuard<'_> {
     }
 }
 
-fn stripped_tail_logical_lines(
-    screen: &vt100::Screen,
+fn stripped_tail_logical_lines<F>(
     mut lines: Vec<ScreenLogicalLine>,
     rows: u16,
-    cols: u16,
-) -> Option<Vec<ScreenLogicalLine>> {
+    is_row_blank: F,
+) -> Option<Vec<ScreenLogicalLine>>
+where
+    F: Fn(u16) -> bool,
+{
     if let Some(cut) = find_trailing_input_box_start(
         &lines,
         |l| l.is_blank,
@@ -521,8 +523,8 @@ fn stripped_tail_logical_lines(
             .count()
             > 0;
         let has_body_above = lines[..last_idx].iter().any(|l| !is_skippable_tail_line(l));
-        let summary_row_below_blank = lines[last_idx].end_row + 1 < rows
-            && row_is_blank_on_screen(screen, lines[last_idx].end_row + 1, cols);
+        let summary_row_below_blank =
+            lines[last_idx].end_row + 1 < rows && is_row_blank(lines[last_idx].end_row + 1);
         if has_body_above && (has_blank_before_summary || !summary_row_below_blank) {
             lines.pop();
             while lines.last().is_some_and(is_skippable_tail_line) {
@@ -547,7 +549,9 @@ pub fn extract_response_tail_anchor(screen: &mut vt100::Screen) -> Vec<String> {
     let (rows_nz, cols_nz) = guard.screen.size();
     let (rows, cols) = (rows_nz.get(), cols_nz.get());
     let raw_lines = extract_screen_logical_lines(guard.screen, rows, cols);
-    let Some(lines) = stripped_tail_logical_lines(guard.screen, raw_lines, rows, cols) else {
+    let Some(lines) = stripped_tail_logical_lines(raw_lines, rows, |r| {
+        row_is_blank_on_screen(guard.screen, r, cols)
+    }) else {
         return Vec::new();
     };
 
@@ -664,8 +668,49 @@ pub fn compute_vt_timestamp_overlays(
     }
 
     let logical = extract_screen_logical_lines(screen, annot_rows, eff_cols);
+    let cursor_row =
+        (scrollback_offset == 0 && !screen.hide_cursor()).then(|| screen.cursor_position().0);
+    compute_timestamp_overlays_from_logical_lines(
+        logical,
+        |r| row_is_blank_on_screen(screen, r, eff_cols),
+        |r| vt_row_is_safe_blank_for_overlay(screen, r, eff_cols),
+        row_start,
+        annot_rows,
+        eff_cols,
+        scrollback_offset,
+        cursor_row,
+        entries,
+        allow_tail_fallback,
+        now_secs,
+        utc_offset_secs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_timestamp_overlays_from_logical_lines<FB, FS>(
+    logical: Vec<ScreenLogicalLine>,
+    is_row_blank: FB,
+    is_safe_blank: FS,
+    row_start: u16,
+    annot_rows: u16,
+    eff_cols: u16,
+    scrollback_offset: usize,
+    cursor_row: Option<u16>,
+    entries: &[ReplyTimestampEntry],
+    allow_tail_fallback: bool,
+    now_secs: u64,
+    utc_offset_secs: i64,
+) -> Option<Vec<Option<VtTimestampOverlay>>>
+where
+    FB: Fn(u16) -> bool,
+    FS: Fn(u16) -> bool,
+{
+    if entries.is_empty() || annot_rows <= row_start || eff_cols < 5 {
+        return None;
+    }
+
     let stripped_body = (scrollback_offset == 0)
-        .then(|| stripped_tail_logical_lines(screen, logical.clone(), annot_rows, eff_cols))
+        .then(|| stripped_tail_logical_lines(logical.clone(), annot_rows, &is_row_blank))
         .flatten();
     let max_body_end_row = stripped_body
         .as_ref()
@@ -675,9 +720,6 @@ pub fn compute_vt_timestamp_overlays(
     if non_empty.is_empty() {
         return None;
     }
-
-    let cursor_row =
-        (scrollback_offset == 0 && !screen.hide_cursor()).then(|| screen.cursor_position().0);
 
     let mut overlays = vec![None; usize::from(annot_rows)];
     let mut placed_any = false;
@@ -695,7 +737,7 @@ pub fn compute_vt_timestamp_overlays(
         if cursor_row == Some(target_row) {
             return false;
         }
-        if !vt_row_is_safe_blank_for_overlay(screen, target_row, eff_cols) {
+        if !is_safe_blank(target_row) {
             return false;
         }
         let preferred_col = indent.min(2);
@@ -751,7 +793,7 @@ pub fn compute_vt_timestamp_overlays(
 
     if allow_tail_fallback && !latest_matched {
         if let Some(stripped) = stripped_body
-            .or_else(|| stripped_tail_logical_lines(screen, logical, annot_rows, eff_cols))
+            .or_else(|| stripped_tail_logical_lines(logical, annot_rows, &is_row_blank))
         {
             if let Some(tail_line) = stripped.last() {
                 let target_row = tail_line.end_row.saturating_add(1);

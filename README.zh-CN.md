@@ -107,6 +107,7 @@ mkdir -p ~/.local/bin && install -m 755 target/release/hct ~/.local/bin/hct
 | `-e, --eink` / `--no-eink` | 开启或关闭黑白墨水屏高对比低刷模式 |
 | `--eink-color` / `--no-eink-color` | 开启或关闭 Kaleido 彩墨点缀模式（会自动开启 `-e`） |
 | `--eink-interval-ms <毫秒>` | 墨水屏模式下的被动输出合并间隔（默认 `250`，上限 `2000`） |
+| `--compact` / `--no-compact` | 开启或关闭清爽模式（将连续 AI 思考与工具步骤原位折叠为 1 行走马灯） |
 | `--allow-nested` / `--no-allow-nested` | 允许或禁止在 `hc`、`herdr`、`tmux`、`zellij`、`screen` 内嵌套运行 |
 | `--version` | 查看当前安装版本号 |
 
@@ -121,6 +122,7 @@ touch_mode = false
 eink = false
 eink_color = false
 eink_interval_ms = 250
+compact = false
 allow_nested = false
 ```
 
@@ -152,6 +154,7 @@ allow_nested = false
 | 整页上 / 下翻页 | `^b PgUp` / `^b PgDn` | `Shift+PgUp`（回滚模式中直接 `PgUp` / `PgDn`） |
 | 内置书页阅读器 | `^b v` | 点 `[ ? ]` 中 `[ 📖 Reader ]`（`c`/`f`/`Tab` 切换精简/完整，`r` 刷新，`l` 回最新） |
 | 墨水屏 / 彩墨模式 | `^b e` / `^b E` | 在 `[ ? ]` 面板中点击切换 |
+| 清爽模式（工具链单行走马灯） | `^b z` | 在 `[ ? ]` 面板中点击 `[ ≡ Compact ]` 切换 |
 | 手动清残影重绘 | `^b r` | 在 `[ ? ]` 面板中点击 `[ ↻ Redraw ]` |
 
 ### 会话与帮助

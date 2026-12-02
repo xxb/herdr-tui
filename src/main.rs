@@ -1,3 +1,4 @@
+mod compact;
 mod core;
 mod keys;
 mod model;
@@ -11,6 +12,7 @@ mod wire;
 
 pub(crate) const BUILD_VERSION: &str = env!("HCT_BUILD_VERSION");
 
+use crate::compact::{build_compact_vt_view, CompactVtView};
 use crate::core::{CoreClient, CoreMessage};
 use crate::keys::{
     encode_key_event, is_prefix_key, match_direct_action, match_prefix_action, prefix_bytes,
@@ -21,17 +23,18 @@ use crate::timestamps::{
     build_bottom_bar_reply_candidates, compute_vt_timestamp_overlays, ReplyTimestampEntry,
     ReplyTimestampStore,
 };
+use crate::ui::{
+    build_compact_eink_screen_snapshot, capture_eink_screen_snapshot_with_timestamps,
+    collect_fuzzy_items, collect_overview_items, compute_terminal_rect, find_hit_target,
+    is_active_tab_agent, is_in_rect, is_on_dpad_disc, overview_selection_after_query_change,
+    overview_selection_for_index, reader_body_metrics, reader_initial_scroll,
+    render_ui_with_compact, resolve_dpad_disc_rect, resolve_fuzzy_selection,
+    resolve_mod_cross_rect, resolve_overview_selection, scan_viewport_initial_code_fence,
+    vt_live_row_start, EinkScreenSnapshot, HitRegion, HitTarget, Modal, OverviewItem,
+    OverviewSelection, PromptKind, TerminalSelection,
+};
 #[cfg(test)]
 use crate::ui::{capture_eink_screen_snapshot, capture_eink_screen_snapshot_with_color_and_fence};
-use crate::ui::{
-    capture_eink_screen_snapshot_with_timestamps, collect_fuzzy_items, collect_overview_items,
-    compute_terminal_rect, find_hit_target, is_active_tab_agent, is_in_rect, is_on_dpad_disc,
-    overview_selection_after_query_change, overview_selection_for_index, reader_body_metrics,
-    reader_initial_scroll, render_ui_with_timestamps, resolve_dpad_disc_rect,
-    resolve_fuzzy_selection, resolve_mod_cross_rect, resolve_overview_selection,
-    scan_viewport_initial_code_fence, vt_live_row_start, EinkScreenSnapshot, HitRegion, HitTarget,
-    Modal, OverviewItem, OverviewSelection, PromptKind, TerminalSelection,
-};
 use crate::usage::UsageTracker;
 use anyhow::Result;
 use clap::Parser;
@@ -230,6 +233,43 @@ struct Cli {
     /// Passive PTY output coalescing interval in milliseconds when --eink is enabled (default: 250, max: 2000)
     #[arg(long)]
     eink_interval_ms: Option<u64>,
+
+    /// Fold contiguous AI agent process/tool rows into 1 in-place ticker row
+    #[arg(long)]
+    compact: bool,
+
+    /// Disable compact process mode (overrides `ui.compact = true` or `HCT_COMPACT`)
+    #[arg(long, conflicts_with = "compact")]
+    no_compact: bool,
+}
+
+fn resolve_compact_mode<F>(
+    cli_compact: bool,
+    cli_no_compact: bool,
+    cfg_compact: Option<bool>,
+    mut get_env: F,
+) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if cli_compact {
+        return true;
+    }
+    if cli_no_compact {
+        return false;
+    }
+    if let Some(v) = cfg_compact {
+        return v;
+    }
+    if let Some(raw) = get_env("HCT_COMPACT") {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        match trimmed.as_str() {
+            "1" | "true" | "yes" | "on" => return true,
+            "0" | "false" | "no" | "off" => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn resolve_eink_color_mode<F>(
@@ -2847,6 +2887,12 @@ fn main() -> Result<()> {
         read_env_lossy,
     );
     let eink_interval = resolve_eink_interval(cli.eink_interval_ms, file_cfg.ui.eink_interval_ms);
+    let compact_mode = resolve_compact_mode(
+        cli.compact,
+        cli.no_compact,
+        file_cfg.ui.compact,
+        read_env_lossy,
+    );
     let (in_tmux, in_screen) = detect_multiplexer_env();
     let herdr_session = resolve_herdr_session(cli.session.as_deref(), read_env_lossy);
     let connect_session = connect_session_arg(cli.session.as_deref(), herdr_session.as_deref());
@@ -2922,6 +2968,7 @@ fn main() -> Result<()> {
         eink_mode,
         eink_color,
         eink_interval,
+        compact_mode,
         &mut session_reporter,
     );
 
@@ -3404,6 +3451,7 @@ fn execute_action_full(
     force_clear: &mut bool,
     pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
 ) -> Result<bool> {
+    let mut dummy_compact = false;
     execute_action_full_with_timestamps(
         action,
         core,
@@ -3417,6 +3465,7 @@ fn execute_action_full(
         reader_rect,
         eink_mode,
         eink_color,
+        &mut dummy_compact,
         force_clear,
         pending_reader_rpc,
         None,
@@ -3437,6 +3486,7 @@ fn execute_action_full_with_timestamps(
     reader_rect: Rect,
     eink_mode: &mut bool,
     eink_color: &mut bool,
+    compact_mode: &mut bool,
     force_clear: &mut bool,
     pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
     reply_timestamps: Option<&ReplyTimestampStore>,
@@ -3559,6 +3609,9 @@ fn execute_action_full_with_timestamps(
                 *eink_color = !*eink_color;
             }
             *force_clear = true;
+        }
+        Action::ToggleCompact => {
+            *compact_mode = !*compact_mode;
         }
         Action::RedrawScreen => {
             *force_clear = true;
@@ -4679,6 +4732,7 @@ fn promote_due_pty_dirty_with_color(
         selection,
         force_clear,
         false,
+        false,
         &[],
         false,
         0,
@@ -4704,6 +4758,7 @@ fn promote_due_pty_dirty_with_timestamps(
     modal: &Modal,
     selection: &Option<TerminalSelection>,
     force_clear: bool,
+    compact_mode: bool,
     is_active_agent: bool,
     active_ts_entries: &[ReplyTimestampEntry],
     allow_tail_fallback: bool,
@@ -4725,36 +4780,60 @@ fn promote_due_pty_dirty_with_timestamps(
         if let Some(att) = active_addr.and_then(|a| attached_map.get_mut(a)) {
             let row_start =
                 att.apply_scrollback_and_viewport_row_start(term_rect.height, scrollback_offset);
-            let vt_sb = att.parser.screen().scrollback();
-            let initial_in_code_fence = att.viewport_initial_code_fence(vt_sb);
-            let ts_overlays = (is_active_agent && !active_ts_entries.is_empty())
-                .then(|| {
-                    let scr = att.parser.screen();
-                    let (scr_rows_nz, scr_cols_nz) = scr.size();
-                    let rows = term_rect.height.min(scr_rows_nz.get());
-                    let cols = term_rect.width.min(scr_cols_nz.get());
-                    compute_vt_timestamp_overlays(
-                        scr,
-                        row_start,
-                        rows,
-                        cols,
-                        *scrollback_offset,
-                        active_ts_entries,
-                        allow_tail_fallback && *scrollback_offset == 0,
-                        now_secs,
-                        utc_offset_secs,
-                    )
-                })
-                .flatten();
-            let snap = capture_eink_screen_snapshot_with_timestamps(
-                att.parser.screen(),
-                term_rect,
-                *scrollback_offset,
-                eink_color,
-                initial_in_code_fence,
-                row_start,
-                ts_overlays.as_deref(),
-            );
+            let compact_snap = if compact_mode
+                && is_active_agent
+                && !att.parser.screen().alternate_screen()
+            {
+                build_compact_vt_view(
+                    att.parser.screen_mut(),
+                    row_start,
+                    term_rect.height,
+                    term_rect.width,
+                    *scrollback_offset,
+                    eink_color,
+                    active_ts_entries,
+                    allow_tail_fallback && *scrollback_offset == 0,
+                    now_secs,
+                    utc_offset_secs,
+                )
+                .map(|cv| build_compact_eink_screen_snapshot(&cv, *scrollback_offset, eink_color))
+            } else {
+                None
+            };
+            let snap = if let Some(cs) = compact_snap {
+                cs
+            } else {
+                let vt_sb = att.parser.screen().scrollback();
+                let initial_in_code_fence = att.viewport_initial_code_fence(vt_sb);
+                let ts_overlays = (is_active_agent && !active_ts_entries.is_empty())
+                    .then(|| {
+                        let scr = att.parser.screen();
+                        let (scr_rows_nz, scr_cols_nz) = scr.size();
+                        let rows = term_rect.height.min(scr_rows_nz.get());
+                        let cols = term_rect.width.min(scr_cols_nz.get());
+                        compute_vt_timestamp_overlays(
+                            scr,
+                            row_start,
+                            rows,
+                            cols,
+                            *scrollback_offset,
+                            active_ts_entries,
+                            allow_tail_fallback && *scrollback_offset == 0,
+                            now_secs,
+                            utc_offset_secs,
+                        )
+                    })
+                    .flatten();
+                capture_eink_screen_snapshot_with_timestamps(
+                    att.parser.screen(),
+                    term_rect,
+                    *scrollback_offset,
+                    eink_color,
+                    initial_in_code_fence,
+                    row_start,
+                    ts_overlays.as_deref(),
+                )
+            };
             if last_eink_snap
                 .as_ref()
                 .is_some_and(|(a, prev)| Some(a.as_str()) == active_addr && prev == &snap)
@@ -4769,6 +4848,38 @@ fn promote_due_pty_dirty_with_timestamps(
     }
     *dirty = true;
     pty_pacer.on_promoted_or_drawn();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_selection_compact_view(
+    scr: &mut vt100::Screen,
+    row_start: u16,
+    term_rect: Rect,
+    scrollback_offset: usize,
+    compact_mode: bool,
+    is_agent: bool,
+    eink_mode: bool,
+    eink_color: bool,
+    ts_entries: &[ReplyTimestampEntry],
+    allow_tail_fallback: bool,
+    now_secs: u64,
+    utc_offset_secs: i64,
+) -> Option<CompactVtView> {
+    if !(compact_mode && is_agent && !scr.alternate_screen()) {
+        return None;
+    }
+    build_compact_vt_view(
+        scr,
+        row_start,
+        term_rect.height,
+        term_rect.width,
+        scrollback_offset,
+        eink_mode && eink_color,
+        ts_entries,
+        allow_tail_fallback && scrollback_offset == 0,
+        now_secs,
+        utc_offset_secs,
+    )
 }
 
 fn capture_selection_snapshot(
@@ -4809,6 +4920,7 @@ fn run_app(
     eink_mode: bool,
     eink_color: bool,
     eink_interval: Duration,
+    compact_mode: bool,
     session_reporter: &mut OuterSessionReporter,
 ) -> Result<()> {
     let mut attached_map: BTreeMap<String, AttachedTerminal> = BTreeMap::new();
@@ -4827,6 +4939,7 @@ fn run_app(
         eink_mode,
         eink_color,
         eink_interval,
+        compact_mode,
         session_reporter,
         &mut attached_map,
         &mut active_addr,
@@ -4855,6 +4968,7 @@ fn run_app_loop(
     mut eink_mode: bool,
     mut eink_color: bool,
     eink_interval: Duration,
+    mut compact_mode: bool,
     session_reporter: &mut OuterSessionReporter,
     attached_map: &mut BTreeMap<String, AttachedTerminal>,
     active_addr: &mut Option<String>,
@@ -4882,6 +4996,7 @@ fn run_app_loop(
     let mut selection_vt_seq: Option<u64> = None;
     let mut selection_initial_fence = false;
     let mut selection_row_start: u16 = 0;
+    let mut selection_compact_view: Option<CompactVtView> = None;
     let mut clipboard_buffer = String::new();
     let mut copied_until: Option<Instant> = None;
     let mut pending_attach_retry: Option<(String, Instant)> = None;
@@ -5134,6 +5249,7 @@ fn run_app_loop(
             &modal,
             &selection,
             force_clear,
+            compact_mode,
             pre_is_agent,
             pre_ts_entries,
             pre_allow_tail_fallback,
@@ -5617,6 +5733,7 @@ fn run_app_loop(
                                             ctrl_active = false;
                                             alt_active = false;
                                             let prev_eink = (eink_mode, eink_color);
+                                            let prev_compact = compact_mode;
                                             let mut action_force_clear = false;
                                             if execute_action_full_with_timestamps(
                                                 act,
@@ -5631,6 +5748,7 @@ fn run_app_loop(
                                                 area,
                                                 &mut eink_mode,
                                                 &mut eink_color,
+                                                &mut compact_mode,
                                                 &mut action_force_clear,
                                                 Some(&mut pending_reader_rpc),
                                                 Some(&reply_timestamps),
@@ -5641,6 +5759,12 @@ fn run_app_loop(
                                                     &mut pending_credit_bytes,
                                                 );
                                                 return Ok(());
+                                            }
+                                            if compact_mode != prev_compact {
+                                                selection = None;
+                                                selection_screen = None;
+                                                selection_vt_seq = None;
+                                                selection_compact_view = None;
                                             }
                                             if action_force_clear {
                                                 force_clear = true;
@@ -5788,6 +5912,7 @@ fn run_app_loop(
                                         }
                                         HitTarget::SendKey(kev) => {
                                             let prev_eink = (eink_mode, eink_color);
+                                            let prev_compact = compact_mode;
                                             let mut action_force_clear = false;
                                             match handle_key_event_full_with_timestamps(
                                                 kev,
@@ -5805,6 +5930,7 @@ fn run_app_loop(
                                                 area,
                                                 &mut eink_mode,
                                                 &mut eink_color,
+                                                &mut compact_mode,
                                                 &mut action_force_clear,
                                                 Some(&mut pending_reader_rpc),
                                                 Some(&reply_timestamps),
@@ -5819,6 +5945,13 @@ fn run_app_loop(
                                                 }
                                                 KeyOutcome::UiChanged => dirty = true,
                                                 KeyOutcome::ForwardedToPty => {}
+                                            }
+                                            if compact_mode != prev_compact {
+                                                selection = None;
+                                                selection_screen = None;
+                                                selection_vt_seq = None;
+                                                selection_compact_view = None;
+                                                dirty = true;
                                             }
                                             if action_force_clear {
                                                 force_clear = true;
@@ -5935,13 +6068,31 @@ fn run_app_loop(
                                                 if sel.is_non_empty() && selection_screen.is_none()
                                                 {
                                                     if let Some(att) = active_att {
-                                                        let (scr, vt_seq, init_fence, row_start) =
-                                                            capture_selection_snapshot(
-                                                                att,
-                                                                term_rect.height,
+                                                        let (
+                                                            mut scr,
+                                                            vt_seq,
+                                                            init_fence,
+                                                            row_start,
+                                                        ) = capture_selection_snapshot(
+                                                            att,
+                                                            term_rect.height,
+                                                            scrollback_offset,
+                                                            eink_mode || is_active_tab_agent(world),
+                                                        );
+                                                        selection_compact_view =
+                                                            capture_selection_compact_view(
+                                                                &mut scr,
+                                                                row_start,
+                                                                term_rect,
                                                                 scrollback_offset,
-                                                                eink_mode
-                                                                    || is_active_tab_agent(world),
+                                                                compact_mode,
+                                                                pre_is_agent,
+                                                                eink_mode,
+                                                                eink_color,
+                                                                pre_ts_entries,
+                                                                pre_allow_tail_fallback,
+                                                                now_secs_pre,
+                                                                utc_offset_pre,
                                                             );
                                                         selection_screen = Some(scr);
                                                         selection_vt_seq = Some(vt_seq);
@@ -5958,12 +6109,27 @@ fn run_app_loop(
                                     if sel.update_drag(term_rect, mev.column, mev.row) {
                                         if sel.is_non_empty() && selection_screen.is_none() {
                                             if let Some(att) = active_att {
-                                                let (scr, vt_seq, init_fence, row_start) =
+                                                let (mut scr, vt_seq, init_fence, row_start) =
                                                     capture_selection_snapshot(
                                                         att,
                                                         term_rect.height,
                                                         scrollback_offset,
                                                         eink_mode || is_active_tab_agent(world),
+                                                    );
+                                                selection_compact_view =
+                                                    capture_selection_compact_view(
+                                                        &mut scr,
+                                                        row_start,
+                                                        term_rect,
+                                                        scrollback_offset,
+                                                        compact_mode,
+                                                        pre_is_agent,
+                                                        eink_mode,
+                                                        eink_color,
+                                                        pre_ts_entries,
+                                                        pre_allow_tail_fallback,
+                                                        now_secs_pre,
+                                                        utc_offset_pre,
                                                     );
                                                 selection_screen = Some(scr);
                                                 selection_vt_seq = Some(vt_seq);
@@ -6037,6 +6203,7 @@ fn run_app_loop(
                                             }
                                             Some(HitTarget::SendKey(kev)) => {
                                                 let prev_eink = (eink_mode, eink_color);
+                                                let prev_compact = compact_mode;
                                                 let mut action_force_clear = false;
                                                 match handle_key_event_full_with_timestamps(
                                                     kev,
@@ -6054,6 +6221,7 @@ fn run_app_loop(
                                                     area,
                                                     &mut eink_mode,
                                                     &mut eink_color,
+                                                    &mut compact_mode,
                                                     &mut action_force_clear,
                                                     Some(&mut pending_reader_rpc),
                                                     Some(&reply_timestamps),
@@ -6068,6 +6236,13 @@ fn run_app_loop(
                                                     }
                                                     KeyOutcome::UiChanged => dirty = true,
                                                     KeyOutcome::ForwardedToPty => {}
+                                                }
+                                                if compact_mode != prev_compact {
+                                                    selection = None;
+                                                    selection_screen = None;
+                                                    selection_vt_seq = None;
+                                                    selection_compact_view = None;
+                                                    dirty = true;
                                                 }
                                                 if action_force_clear {
                                                     force_clear = true;
@@ -6108,30 +6283,49 @@ fn run_app_loop(
                                         }
                                         sel.active = false;
                                         let snap = selection_screen.take();
+                                        let snap_compact = selection_compact_view.take();
                                         let snap_seq = selection_vt_seq.take();
                                         let snap_row_start = selection_row_start;
                                         if sel.is_non_empty() {
-                                            let text =
-                                                if let Some(ref screen) = snap {
-                                                    Some(sel.extract_text_with_row_offset(
-                                                        screen,
-                                                        snap_row_start,
-                                                    ))
-                                                } else if let Some(att) = active_att {
-                                                    let mut scr = att.parser.screen().clone();
-                                                    let mut sb = scrollback_offset;
-                                                    let row_start =
-                                                        apply_scrollback_and_row_start_on_screen(
-                                                            &mut scr,
-                                                            term_rect.height,
-                                                            &mut sb,
-                                                        );
+                                            let text = if let Some(ref cv) = snap_compact {
+                                                Some(cv.extract_selected_text(sel))
+                                            } else if let Some(ref screen) = snap {
+                                                Some(sel.extract_text_with_row_offset(
+                                                    screen,
+                                                    snap_row_start,
+                                                ))
+                                            } else if let Some(att) = active_att {
+                                                let mut scr = att.parser.screen().clone();
+                                                let mut sb = scrollback_offset;
+                                                let row_start =
+                                                    apply_scrollback_and_row_start_on_screen(
+                                                        &mut scr,
+                                                        term_rect.height,
+                                                        &mut sb,
+                                                    );
+                                                if let Some(cv) = capture_selection_compact_view(
+                                                    &mut scr,
+                                                    row_start,
+                                                    term_rect,
+                                                    scrollback_offset,
+                                                    compact_mode,
+                                                    pre_is_agent,
+                                                    eink_mode,
+                                                    eink_color,
+                                                    pre_ts_entries,
+                                                    pre_allow_tail_fallback,
+                                                    now_secs_pre,
+                                                    utc_offset_pre,
+                                                ) {
+                                                    Some(cv.extract_selected_text(sel))
+                                                } else {
                                                     Some(sel.extract_text_with_row_offset(
                                                         &scr, row_start,
                                                     ))
-                                                } else {
-                                                    None
-                                                };
+                                                }
+                                            } else {
+                                                None
+                                            };
                                             if let Some(text) = text.filter(|t| !t.is_empty()) {
                                                 clipboard_buffer = text.clone();
                                                 copy_to_clipboard(&text);
@@ -6503,6 +6697,7 @@ fn run_app_loop(
                                 dirty = true;
                             }
                             let prev_eink = (eink_mode, eink_color);
+                            let prev_compact = compact_mode;
                             let mut action_force_clear = false;
                             match handle_key_event_full_with_timestamps(
                                 kev,
@@ -6520,6 +6715,7 @@ fn run_app_loop(
                                 area,
                                 &mut eink_mode,
                                 &mut eink_color,
+                                &mut compact_mode,
                                 &mut action_force_clear,
                                 Some(&mut pending_reader_rpc),
                                 Some(&reply_timestamps),
@@ -6536,6 +6732,13 @@ fn run_app_loop(
                                     dirty = true;
                                 }
                                 KeyOutcome::ForwardedToPty => {}
+                            }
+                            if compact_mode != prev_compact {
+                                selection = None;
+                                selection_screen = None;
+                                selection_vt_seq = None;
+                                selection_compact_view = None;
+                                dirty = true;
                             }
                             if action_force_clear {
                                 force_clear = true;
@@ -6807,6 +7010,7 @@ fn run_app_loop(
             &modal,
             &selection,
             force_clear,
+            compact_mode,
             pre_is_agent,
             pre_ts_entries,
             allow_vt_tail_fallback,
@@ -6829,12 +7033,44 @@ fn run_app_loop(
         if selection_screen.is_none() {
             selection_initial_fence = false;
             selection_row_start = 0;
+            selection_compact_view = None;
         }
 
         if dirty {
             let use_selection_screen =
                 selection.as_ref().is_some_and(|s| s.active) && selection_screen.is_some();
-            let initial_in_code_fence = if (eink_mode || is_active_tab_agent(world))
+            let active_compact_view = if !use_selection_screen
+                && compact_mode
+                && pre_is_agent
+                && !matches!(modal, Modal::TabOverview { .. } | Modal::Reader { .. })
+            {
+                active_addr
+                    .as_ref()
+                    .and_then(|a| attached_map.get_mut(a))
+                    .and_then(|att| {
+                        build_compact_vt_view(
+                            att.parser.screen_mut(),
+                            active_row_start,
+                            term_rect.height,
+                            term_rect.width,
+                            scrollback_offset,
+                            eink_mode && eink_color,
+                            pre_ts_entries,
+                            allow_vt_tail_fallback && scrollback_offset == 0,
+                            now_secs_pre,
+                            utc_offset_pre,
+                        )
+                    })
+            } else {
+                None
+            };
+            let effective_compact_view = if use_selection_screen {
+                selection_compact_view.as_ref()
+            } else {
+                active_compact_view.as_ref()
+            };
+            let initial_in_code_fence = if effective_compact_view.is_none()
+                && (eink_mode || is_active_tab_agent(world))
                 && !matches!(modal, Modal::TabOverview { .. } | Modal::Reader { .. })
             {
                 if use_selection_screen {
@@ -6865,7 +7101,8 @@ fn run_app_loop(
             let copied_flash = copied_until.is_some();
             let mod_dragging = dpad_drag.as_ref().is_some_and(|d| d.is_mod && d.moved);
             let dpad_dragging = dpad_drag.as_ref().is_some_and(|d| !d.is_mod && d.moved);
-            let timestamp_overlays = if pre_is_agent
+            let timestamp_overlays = if effective_compact_view.is_none()
+                && pre_is_agent
                 && !pre_ts_entries.is_empty()
                 && !matches!(modal, Modal::TabOverview { .. } | Modal::Reader { .. })
             {
@@ -6913,7 +7150,7 @@ fn run_app_loop(
             let mut geom_eink_snapshot = None;
             let mut geom_hidden_cursor_pos = None;
             terminal.draw(|f| {
-                let geom = render_ui_with_timestamps(
+                let geom = render_ui_with_compact(
                     f,
                     world,
                     scr_ref,
@@ -6938,6 +7175,8 @@ fn run_app_loop(
                     effective_row_start,
                     timestamp_overlays.as_deref(),
                     &last_reply_candidates,
+                    compact_mode,
+                    effective_compact_view,
                 );
                 last_hits = geom.hits;
                 last_mod_rect = geom.mod_rect;
@@ -6981,6 +7220,7 @@ fn handle_shortcut_in_tab_overview_with_timestamps(
     reader_rect: Rect,
     eink_mode: &mut bool,
     eink_color: &mut bool,
+    compact_mode: &mut bool,
     force_clear: &mut bool,
     mut pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
     reply_timestamps: Option<&ReplyTimestampStore>,
@@ -7014,6 +7254,7 @@ fn handle_shortcut_in_tab_overview_with_timestamps(
                     reader_rect,
                     eink_mode,
                     eink_color,
+                    compact_mode,
                     force_clear,
                     pending_reader_rpc.as_deref_mut(),
                     reply_timestamps,
@@ -7030,6 +7271,7 @@ fn handle_shortcut_in_tab_overview_with_timestamps(
                     | Action::ToggleHelp
                     | Action::ToggleEink
                     | Action::ToggleEinkColor
+                    | Action::ToggleCompact
                     | Action::RedrawScreen
             ) {
                 *modal = Modal::None;
@@ -7047,6 +7289,7 @@ fn handle_shortcut_in_tab_overview_with_timestamps(
                 reader_rect,
                 eink_mode,
                 eink_color,
+                compact_mode,
                 force_clear,
                 pending_reader_rpc,
                 reply_timestamps,
@@ -7158,6 +7401,7 @@ fn handle_key_event_full(
     force_clear: &mut bool,
     pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
 ) -> Result<KeyOutcome> {
+    let mut dummy_compact = false;
     handle_key_event_full_with_timestamps(
         kev,
         core,
@@ -7174,6 +7418,7 @@ fn handle_key_event_full(
         reader_rect,
         eink_mode,
         eink_color,
+        &mut dummy_compact,
         force_clear,
         pending_reader_rpc,
         None,
@@ -7197,6 +7442,7 @@ fn handle_key_event_full_with_timestamps(
     reader_rect: Rect,
     eink_mode: &mut bool,
     eink_color: &mut bool,
+    compact_mode: &mut bool,
     force_clear: &mut bool,
     mut pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
     reply_timestamps: Option<&ReplyTimestampStore>,
@@ -7355,6 +7601,7 @@ fn handle_key_event_full_with_timestamps(
                     reader_rect,
                     eink_mode,
                     eink_color,
+                    compact_mode,
                     force_clear,
                     pending_reader_rpc,
                     reply_timestamps,
@@ -7371,6 +7618,7 @@ fn handle_key_event_full_with_timestamps(
                         | Action::ToggleHelp
                         | Action::ToggleEink
                         | Action::ToggleEinkColor
+                        | Action::ToggleCompact
                         | Action::RedrawScreen
                 ) {
                     *modal = Modal::None;
@@ -7407,6 +7655,7 @@ fn handle_key_event_full_with_timestamps(
                 reader_rect,
                 eink_mode,
                 eink_color,
+                compact_mode,
                 force_clear,
                 pending_reader_rpc,
                 reply_timestamps,
@@ -7488,6 +7737,7 @@ fn handle_key_event_full_with_timestamps(
                     reader_rect,
                     eink_mode,
                     eink_color,
+                    compact_mode,
                     force_clear,
                     pending_reader_rpc,
                     reply_timestamps,
@@ -7615,6 +7865,7 @@ fn handle_key_event_full_with_timestamps(
                     reader_rect,
                     eink_mode,
                     eink_color,
+                    compact_mode,
                     force_clear,
                     pending_reader_rpc,
                     reply_timestamps,
@@ -7727,6 +7978,7 @@ fn handle_key_event_full_with_timestamps(
             reader_rect,
             eink_mode,
             eink_color,
+            compact_mode,
             force_clear,
             pending_reader_rpc,
             reply_timestamps,
@@ -9992,6 +10244,65 @@ mod tests {
     }
 
     #[test]
+    fn resolve_compact_mode_respects_cli_config_and_env_precedence() {
+        let env_map = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+
+        assert!(resolve_compact_mode(
+            true,
+            false,
+            Some(false),
+            env_map(&[("HCT_COMPACT", "0")])
+        ));
+        assert!(!resolve_compact_mode(
+            false,
+            true,
+            Some(true),
+            env_map(&[("HCT_COMPACT", "1")])
+        ));
+        assert!(resolve_compact_mode(
+            false,
+            false,
+            Some(true),
+            env_map(&[("HCT_COMPACT", "0")])
+        ));
+        assert!(!resolve_compact_mode(
+            false,
+            false,
+            Some(false),
+            env_map(&[("HCT_COMPACT", "1")])
+        ));
+        assert!(resolve_compact_mode(
+            false,
+            false,
+            None,
+            env_map(&[("HCT_COMPACT", "true")])
+        ));
+        assert!(resolve_compact_mode(
+            false,
+            false,
+            None,
+            env_map(&[("HCT_COMPACT", "yes")])
+        ));
+        assert!(!resolve_compact_mode(
+            false,
+            false,
+            None,
+            env_map(&[("HCT_COMPACT", "off")])
+        ));
+        assert!(!resolve_compact_mode(false, false, None, env_map(&[])));
+
+        let cli_compact = Cli::try_parse_from(["hct", "--compact"]).unwrap();
+        assert!(cli_compact.compact);
+        assert!(Cli::try_parse_from(["hct", "--compact", "--no-compact"]).is_err());
+    }
+
+    #[test]
     fn resolve_eink_color_mode_and_combined_precedence() {
         let env_map = |pairs: &[(&str, &str)]| {
             let pairs: Vec<(String, String)> = pairs
@@ -10255,6 +10566,143 @@ mod tests {
         assert_eq!(main_scrollback_wheel_step(24, false), 3);
         assert_eq!(main_scrollback_wheel_step(24, true), 12);
         assert_eq!(main_scrollback_wheel_step(4, true), 3);
+    }
+
+    #[test]
+    fn compact_shortcut_toggles_state_and_eink_zero_diff_elides_spinner_ticks() {
+        use crate::model::{SharedSpace, SharedTab, TerminalInfo};
+        let core = CoreClient::dummy_for_tests();
+        let mut world = World::default();
+        world.doc.spaces.push(SharedSpace {
+            id: "sp1".to_string(),
+            name: "Work".to_string(),
+            tabs: vec![SharedTab {
+                id: "t1".to_string(),
+                name: "agent".to_string(),
+                root: serde_json::json!({ "content": { "terminal": "hc://term-1" } }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        world.terminals.insert(
+            "hc://term-1".to_string(),
+            TerminalInfo {
+                address: "hc://term-1".to_string(),
+                state: "live".to_string(),
+                status_word: Some("working".to_string()),
+                ..TerminalInfo::default()
+            },
+        );
+
+        let mut sidebar_open = false;
+        let mut prefix_active = false;
+        let mut ctrl_active = false;
+        let mut alt_active = false;
+        let mut scrollback_offset = 0usize;
+        let mut modal = Modal::Help;
+        let term_rect = Rect::new(0, 1, 60, 10);
+        let mut eink_mode = true;
+        let mut eink_color = false;
+        let mut compact_mode = false;
+        let mut force_clear = false;
+
+        // `^b z` toggles compact_mode while keeping Help modal open
+        let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        let z_key = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
+        for kev in [ctrl_b, z_key] {
+            let out = handle_key_event_full_with_timestamps(
+                kev,
+                &core,
+                &mut world,
+                None,
+                "ctrl+b",
+                &mut sidebar_open,
+                &mut prefix_active,
+                &mut ctrl_active,
+                &mut alt_active,
+                &mut scrollback_offset,
+                &mut modal,
+                term_rect,
+                term_rect,
+                &mut eink_mode,
+                &mut eink_color,
+                &mut compact_mode,
+                &mut force_clear,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(out, KeyOutcome::UiChanged);
+        }
+        assert!(compact_mode);
+        assert!(matches!(modal, Modal::Help));
+
+        // E-Ink zero-diff suppression in compact mode elides spinner-only updates
+        modal = Modal::None;
+        let mut attached_map = BTreeMap::new();
+        let mut att = AttachedTerminal::new(1, 60, 10);
+        let t0 = Instant::now();
+        att.process_vt_bytes_at(b"Thought for 2s\r\n\xe2\xa0\x8b Searching...\r\n", t0);
+        let cv = build_compact_vt_view(
+            att.parser.screen_mut(),
+            0,
+            10,
+            60,
+            0,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        let snap = build_compact_eink_screen_snapshot(&cv, 0, false);
+        attached_map.insert("hc://term-1".to_string(), att);
+
+        let last_eink_snap = Some(("hc://term-1".to_string(), snap));
+        let mut pty_dirty = true;
+        let mut pty_pacer = PtyOutputPacer::default();
+        let mut dirty = false;
+        let mut last_draw_at = Some(t0);
+
+        // Advance spinner frame (`⠋` -> `⠙`) and keep cursor on prompt row (row 2, col 0)
+        attached_map
+            .get_mut("hc://term-1")
+            .unwrap()
+            .process_vt_bytes_at(
+                b"\x1b[2;1H\xe2\xa0\x99\x1b[3;1H",
+                t0 + Duration::from_millis(50),
+            );
+
+        promote_due_pty_dirty_with_timestamps(
+            true,
+            false,
+            Duration::from_millis(250),
+            t0 + Duration::from_millis(300),
+            &mut pty_dirty,
+            &mut pty_pacer,
+            &mut dirty,
+            &mut last_draw_at,
+            &last_eink_snap,
+            Some("hc://term-1"),
+            &mut attached_map,
+            term_rect,
+            &mut scrollback_offset,
+            &modal,
+            &None,
+            false,
+            true,
+            true,
+            &[],
+            false,
+            0,
+            0,
+        );
+        assert!(
+            !dirty,
+            "spinner-only tick in compact E-Ink should be suppressed"
+        );
+        assert!(!pty_dirty);
     }
 
     #[test]

@@ -343,11 +343,30 @@ pub(crate) fn is_agent_user_prompt(text: &str) -> bool {
         })
 }
 
+fn is_counted_process_verb(rest: &str) -> bool {
+    ["Checked ", "Read "].iter().any(|v| {
+        rest.strip_prefix(v)
+            .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+fn starts_with_thought_duration(s: &str) -> bool {
+    s.strip_prefix("Thought for ").is_some_and(|tail| {
+        tail.starts_with(|c: char| c.is_ascii_digit())
+            || tail
+                .strip_prefix('<')
+                .is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
 fn is_plain_text_process_row(line: &str, prev_is_process: bool) -> bool {
     const PROCESS_VERBS: &[&str] = &[
         "Ran ",
         "Used ",
         "Explored ",
+        "Exploring ",
+        "Checking ",
+        "Waiting ",
         "Scheduled ",
         "Scheduling ",
         "Scheduling...",
@@ -380,10 +399,7 @@ fn is_plain_text_process_row(line: &str, prev_is_process: bool) -> bool {
         || content.starts_with("└ Tip:")
         || content.starts_with('⎿')
         || content.starts_with('↳')
-        || (leading_spaces <= 4
-            && content
-                .strip_prefix("Thought for ")
-                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit())))
+        || (leading_spaces <= 4 && starts_with_thought_duration(content))
     {
         return true;
     }
@@ -435,6 +451,7 @@ fn is_plain_text_process_row(line: &str, prev_is_process: bool) -> bool {
             || after.starts_with("Reasoning")
             || (marker != "▸ "
                 && (PROCESS_VERBS.iter().any(|v| after.starts_with(v))
+                    || is_counted_process_verb(after)
                     || starts_with_tool_call_syntax(after)))
         {
             return true;
