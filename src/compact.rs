@@ -11,14 +11,16 @@ use crate::timestamps::{
     ScreenLogicalLine, VtTimestampOverlay,
 };
 use crate::ui::{
-    advance_code_fence_state, detect_diff_rows_with_mask_on_grid,
+    advance_code_fence_state, detect_diff_rows_with_mask_on_grid_with_initial,
     detect_process_rows_with_class_and_wrap, has_cardinal_neighbor, is_arc_or_box_drawing_char,
-    is_braille_char, vt_row_fence_line, CodeFenceState, DetectedDiffRows, EinkDiffRowHighlight,
-    ProcessRowClass, TerminalSelection, VtCellLike, VtGridLike,
+    is_braille_char, step_diff_row_state, vt_row_fence_line, CodeFenceState, DetectedDiffRows,
+    DiffScanState, EinkDiffRowHighlight, ProcessRowClass, TerminalSelection, VtCellLike,
+    VtGridLike,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const COMPACT_LOOKBACK_ROWS: usize = 240;
+const COMPACT_INITIAL_LOOKBACK_MAX: usize = 64;
+const COMPACT_PREFIX_CHECKPOINT_STRIDE: usize = 64;
 const MAX_COMPACT_HARVEST_ROWS: usize = u16::MAX as usize;
 
 const FLAG_BOLD: u16 = 1 << 0;
@@ -463,39 +465,107 @@ fn capture_row_from_screen(
     }
 }
 
-fn scan_initial_fence_range(
-    screen: &mut vt100::Screen,
-    start_abs: usize,
-    end_abs: usize,
-    total_sb: usize,
-    scr_rows: u16,
-    cols: u16,
-) -> (CodeFenceState, bool) {
-    let mut code_fence = CodeFenceState::None;
-    let mut prev_wrapped = false;
-    let mut cur_abs = start_abs;
-    let scr_rows_usize = usize::from(scr_rows);
-    while cur_abs < end_abs {
-        let (sb, r_start, take) = if cur_abs < total_sb {
-            let sb = total_sb - cur_abs;
-            let take = (end_abs - cur_abs).min(scr_rows_usize);
-            (sb, 0u16, take)
-        } else {
-            let r_start = cur_abs - total_sb;
-            let take = (end_abs - cur_abs).min(scr_rows_usize - r_start);
-            (0usize, r_start as u16, take)
-        };
-        screen.set_scrollback(sb);
-        for off in 0..take {
-            let r = r_start + (off as u16);
-            if !prev_wrapped {
-                advance_code_fence_state(&mut code_fence, vt_row_fence_line(screen, r, cols));
-            }
-            prev_wrapped = screen.row_wrapped(r);
-        }
-        cur_abs += take;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CompactInitialPrefix {
+    pub code_fence: CodeFenceState,
+    pub diff_state: DiffScanState,
+    pub prev_wrapped: bool,
+}
+
+/// Incremental checkpointed cache of retained-history fence and unified-diff state above
+/// compact mode's lookback window, keyed by `(vt_seq, total_sb, cols, scr_rows)`.
+#[derive(Clone, Debug, Default)]
+pub struct CompactPrefixCache {
+    key: Option<(u64, usize, u16, u16)>,
+    checkpoints: Vec<CompactInitialPrefix>,
+    last_exact: Option<(usize, CompactInitialPrefix)>,
+}
+
+impl CompactPrefixCache {
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.checkpoints.clear();
+        self.last_exact = None;
     }
-    (code_fence, prev_wrapped)
+
+    pub(crate) fn resolve(
+        &mut self,
+        screen: &mut vt100::Screen,
+        vt_seq: u64,
+        end_abs: usize,
+        total_sb: usize,
+        scr_rows: u16,
+        cols: u16,
+    ) -> CompactInitialPrefix {
+        if end_abs == 0 || scr_rows == 0 || cols == 0 {
+            return CompactInitialPrefix::default();
+        }
+        let key = (vt_seq, total_sb, cols, scr_rows);
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.checkpoints.clear();
+            self.checkpoints.push(CompactInitialPrefix::default());
+            self.last_exact = None;
+        }
+        if let Some((cached_abs, cached)) = self.last_exact {
+            if cached_abs == end_abs {
+                return cached;
+            }
+        }
+        let start_cp = (end_abs / COMPACT_PREFIX_CHECKPOINT_STRIDE)
+            .min(self.checkpoints.len().saturating_sub(1));
+        let mut cur_abs = start_cp * COMPACT_PREFIX_CHECKPOINT_STRIDE;
+        let mut state = self.checkpoints[start_cp];
+        if let Some((prev_abs, prev_state)) = self.last_exact {
+            if prev_abs > cur_abs && prev_abs <= end_abs {
+                cur_abs = prev_abs;
+                state = prev_state;
+            }
+        }
+
+        let scr_rows_usize = usize::from(scr_rows);
+        while cur_abs < end_abs {
+            let (sb, r_start, take) = if cur_abs < total_sb {
+                let sb = total_sb - cur_abs;
+                let take = (end_abs - cur_abs).min(scr_rows_usize);
+                (sb, 0u16, take)
+            } else {
+                let r_start = cur_abs - total_sb;
+                let take = (end_abs - cur_abs).min(scr_rows_usize - r_start);
+                (0usize, r_start as u16, take)
+            };
+            screen.set_scrollback(sb);
+            for off in 0..take {
+                let r = r_start + (off as u16);
+                let abs_idx = cur_abs + off;
+                let row_wrapped = screen.row_wrapped(r);
+                let row_is_fence = !state.prev_wrapped
+                    && advance_code_fence_state(
+                        &mut state.code_fence,
+                        vt_row_fence_line(screen, r, cols),
+                    );
+                if row_is_fence {
+                    state.diff_state = DiffScanState {
+                        prev_wrapped: row_wrapped,
+                        ..DiffScanState::default()
+                    };
+                } else if state.code_fence.is_open() {
+                    state.diff_state.prev_wrapped = row_wrapped;
+                    state.diff_state.prev_protected = false;
+                    state.diff_state.prev_highlight = None;
+                } else {
+                    let _ = step_diff_row_state(screen, r, scr_rows, cols, &mut state.diff_state);
+                }
+                state.prev_wrapped = row_wrapped;
+                if abs_idx + 1 == self.checkpoints.len() * COMPACT_PREFIX_CHECKPOINT_STRIDE {
+                    self.checkpoints.push(state);
+                }
+            }
+            cur_abs += take;
+        }
+        self.last_exact = Some((end_abs, state));
+        state
+    }
 }
 
 fn harvest_grid_range(
@@ -666,6 +736,8 @@ fn count_compacted_rows(
 #[allow(clippy::too_many_arguments)]
 fn classify_harvested_grid(
     screen: &mut vt100::Screen,
+    vt_seq: u64,
+    prefix_cache: &mut CompactPrefixCache,
     grid: &CapturedGrid,
     lookback_start: usize,
     total_sb: usize,
@@ -673,27 +745,36 @@ fn classify_harvested_grid(
     eff_cols: u16,
     protect_cursor: bool,
     cur_row: u16,
-) -> (Vec<ProcessRowClass>, DetectedDiffRows) {
-    let (initial_code_fence, initial_prev_wrapped) = if lookback_start > 0 {
-        scan_initial_fence_range(screen, 0, lookback_start, total_sb, scr_rows, eff_cols)
+    keep_diff_highlight: bool,
+) -> (Vec<ProcessRowClass>, Option<DetectedDiffRows>) {
+    let prefix = if lookback_start > 0 {
+        prefix_cache.resolve(screen, vt_seq, lookback_start, total_sb, scr_rows, eff_cols)
     } else {
-        (CodeFenceState::None, false)
+        CompactInitialPrefix::default()
     };
     let grid_rows = u16::try_from(grid.rows.len()).unwrap_or(u16::MAX);
     let mut proc_class = detect_process_rows_with_class_and_wrap(
         grid,
         grid_rows,
         eff_cols,
-        initial_code_fence,
-        initial_prev_wrapped,
+        prefix.code_fence,
+        prefix.prev_wrapped,
     );
-    let detected_diff = detect_diff_rows_with_mask_on_grid(grid, grid_rows, eff_cols);
+    let need_diff = keep_diff_highlight || proc_class.iter().any(|&c| c != ProcessRowClass::None);
+    let detected_diff = need_diff.then(|| {
+        detect_diff_rows_with_mask_on_grid_with_initial(
+            grid,
+            grid_rows,
+            eff_cols,
+            prefix.diff_state,
+        )
+    });
 
     for (i, cls) in proc_class.iter_mut().enumerate().take(grid.rows.len()) {
         if protect_cursor && grid.rows[i].live_scr_row == Some(cur_row) {
             *cls = ProcessRowClass::None;
         }
-        if detected_diff.protected[i] {
+        if detected_diff.as_ref().is_some_and(|d| d.protected[i]) {
             *cls = ProcessRowClass::None;
         }
     }
@@ -719,6 +800,39 @@ pub fn build_compact_vt_view(
     now_secs: u64,
     utc_offset_secs: i64,
 ) -> Option<CompactVtView> {
+    build_compact_vt_view_with_cache(
+        screen,
+        row_start,
+        view_rows,
+        cols,
+        scrollback_offset,
+        eink_mode,
+        eink_color,
+        timestamp_entries,
+        allow_tail_fallback,
+        now_secs,
+        utc_offset_secs,
+        None,
+    )
+}
+
+/// Cache-backed variant of [`build_compact_vt_view`] reusing a per-terminal
+/// [`CompactPrefixCache`] keyed by `(vt_seq, total_sb, cols, scr_rows)`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_compact_vt_view_with_cache(
+    screen: &mut vt100::Screen,
+    row_start: u16,
+    view_rows: u16,
+    cols: u16,
+    scrollback_offset: usize,
+    eink_mode: bool,
+    eink_color: bool,
+    timestamp_entries: &[ReplyTimestampEntry],
+    allow_tail_fallback: bool,
+    now_secs: u64,
+    utc_offset_secs: i64,
+    prefix_cache: Option<(u64, &mut CompactPrefixCache)>,
+) -> Option<CompactVtView> {
     if screen.alternate_screen() || view_rows == 0 || cols == 0 {
         return None;
     }
@@ -741,6 +855,15 @@ pub fn build_compact_vt_view(
         return None;
     }
 
+    let mut local_cache;
+    let (vt_seq, active_prefix_cache) = match prefix_cache {
+        Some((seq, cache)) => (seq, cache),
+        None => {
+            local_cache = CompactPrefixCache::default();
+            (0, &mut local_cache)
+        }
+    };
+
     let guard = ScrollbackRestoreGuard { screen, orig_sb };
 
     let eff_rows_usize = usize::from(eff_rows);
@@ -750,8 +873,7 @@ pub fn build_compact_vt_view(
         .saturating_add(eff_rows_usize - 1)
         .min(total_timeline - 1);
     let initial_lookback = eff_rows_usize
-        .saturating_mul(4)
-        .clamp(64, COMPACT_LOOKBACK_ROWS)
+        .clamp(16, COMPACT_INITIAL_LOOKBACK_MAX)
         .min(MAX_COMPACT_HARVEST_ROWS.saturating_sub(eff_rows_usize));
     let mut lookback_start = view_top_abs.saturating_sub(initial_lookback);
     let mut harvest_end = if scrollback_offset > 0 && lookback_start == 0 {
@@ -776,8 +898,11 @@ pub fn build_compact_vt_view(
     }
 
     let protect_cursor = scrollback_offset == 0 && !hide_cursor;
+    let keep_diff_highlight = eink_mode && eink_color;
     let (mut proc_class, mut detected_diff) = classify_harvested_grid(
         guard.screen,
+        vt_seq,
+        active_prefix_cache,
         &grid,
         lookback_start,
         total_sb,
@@ -785,6 +910,7 @@ pub fn build_compact_vt_view(
         eff_cols,
         protect_cursor,
         cur_row,
+        keep_diff_highlight,
     );
 
     let mut backward_step = initial_lookback.max(64);
@@ -824,6 +950,8 @@ pub fn build_compact_vt_view(
         backward_step = backward_step.saturating_mul(2);
         (proc_class, detected_diff) = classify_harvested_grid(
             guard.screen,
+            vt_seq,
+            active_prefix_cache,
             &grid,
             lookback_start,
             total_sb,
@@ -831,6 +959,7 @@ pub fn build_compact_vt_view(
             eff_cols,
             protect_cursor,
             cur_row,
+            keep_diff_highlight,
         );
     }
 
@@ -869,6 +998,8 @@ pub fn build_compact_vt_view(
             forward_step = forward_step.saturating_mul(2);
             (proc_class, detected_diff) = classify_harvested_grid(
                 guard.screen,
+                vt_seq,
+                active_prefix_cache,
                 &grid,
                 lookback_start,
                 total_sb,
@@ -876,6 +1007,7 @@ pub fn build_compact_vt_view(
                 eff_cols,
                 protect_cursor,
                 cur_row,
+                keep_diff_highlight,
             );
         }
     }
@@ -902,7 +1034,6 @@ pub fn build_compact_vt_view(
 
     let mut i = 0usize;
     let total_rows = grid.rows.len();
-    let keep_diff_highlight = eink_mode && eink_color;
     while i < total_rows {
         if proc_class[i] == ProcessRowClass::None {
             let vis_idx = all_vis.len();
@@ -917,7 +1048,7 @@ pub fn build_compact_vt_view(
             let is_safe_blank = grid.rows[i].is_safe_blank;
             let is_blank = grid.rows[i].is_blank;
             let diff_highlight = keep_diff_highlight
-                .then(|| detected_diff.highlights[i])
+                .then(|| detected_diff.as_ref().and_then(|d| d.highlights[i]))
                 .flatten();
             all_vis.push(CompactVisualRow {
                 cells: std::mem::take(&mut grid.rows[i].cells),
@@ -1872,5 +2003,220 @@ mod tests {
                 assert!(view.rows[4].diff_highlight.is_none());
             }
         }
+    }
+
+    #[test]
+    fn protects_long_unfenced_unified_diff_context_seeded_from_retained_history() {
+        for (eink_mode, eink_color) in [(false, false), (true, false), (true, true)] {
+            let mut parser = vt100::Parser::new(nz(24), nz(80), 400);
+            parser.process(b"@@ -1,200 +1,200 @@\r\n");
+            for i in 0..198 {
+                parser.process(format!(" unchanged ctx {i}\r\n").as_bytes());
+            }
+            parser.process(" Thought for 5s\r\n ● Ran 1 command\r\n".as_bytes());
+            parser.process("  Thought for 1s\r\n  ● Explored 2 files\r\n".as_bytes());
+            parser.process(b"\xe2\x9d\xaf ");
+
+            let view = build_compact_vt_view(
+                parser.screen_mut(),
+                0,
+                24,
+                80,
+                0,
+                eink_mode,
+                eink_color,
+                &[],
+                false,
+                0,
+                0,
+            )
+            .unwrap();
+            let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
+            let thought_idx = texts
+                .iter()
+                .position(|t| t == " Thought for 5s")
+                .expect("hunk context Thought line must remain unfolded");
+            assert_eq!(texts[thought_idx + 1], " ● Ran 1 command");
+            assert!(!view.rows[thought_idx].is_process);
+            assert!(!view.rows[thought_idx + 1].is_process);
+            assert!(view.rows[thought_idx].diff_highlight.is_none());
+            assert!(view.rows[thought_idx + 1].diff_highlight.is_none());
+            assert_eq!(texts[thought_idx + 2], "  ● Explored 2 files [+1]");
+            assert!(view.rows[thought_idx + 2].is_process);
+            assert_eq!(texts[thought_idx + 3], "❯");
+        }
+
+        // A closed fenced ```diff block above initial lookback must not leak hunk state afterward.
+        let mut fenced_parser = vt100::Parser::new(nz(24), nz(80), 400);
+        fenced_parser.process(b"```diff\r\n@@ -1,300 +1,300 @@\r\n");
+        for i in 0..120 {
+            fenced_parser.process(format!(" fenced ctx {i}\r\n").as_bytes());
+        }
+        fenced_parser.process(b"```\r\n");
+        for i in 0..40 {
+            fenced_parser.process(format!("Prose line {i}\r\n").as_bytes());
+        }
+        fenced_parser.process(" Thought for 5s\r\n ● Ran 1 command\r\n❯ ".as_bytes());
+
+        let fenced_view = build_compact_vt_view(
+            fenced_parser.screen_mut(),
+            0,
+            24,
+            80,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        let fenced_texts: Vec<String> = (0..fenced_view.rows.len())
+            .map(|i| row_text(&fenced_view, i))
+            .collect();
+        assert!(!fenced_texts.iter().any(|t| t == " Thought for 5s"));
+        assert!(fenced_texts.iter().any(|t| t == " ● Ran 1 command [+1]"));
+    }
+
+    #[test]
+    fn prefix_cache_reuses_checkpoints_across_same_vt_seq_and_invalidates_on_change() {
+        let mut parser = vt100::Parser::new(nz(20), nz(80), 500);
+        parser.process(b"```rust\r\n");
+        for i in 0..90 {
+            parser.process(format!("let x_{i} = {i};\r\n").as_bytes());
+        }
+        parser.process(b"```\r\n@@ -1,90 +1,90 @@\r\n");
+        for i in 0..88 {
+            parser.process(format!(" diff ctx {i}\r\n").as_bytes());
+        }
+        parser.process(" Thought for 5s\r\n ● Ran 1 command\r\n".as_bytes());
+        for i in 0..20 {
+            parser.process(format!("● Step {i}\r\n").as_bytes());
+        }
+        parser.process(b"\xe2\x9d\xaf ");
+
+        let mut cache = CompactPrefixCache::default();
+        let collect = |v: &CompactVtView| -> Vec<String> {
+            (0..v.rows.len())
+                .map(|idx| extract_row_text_raw(&v.rows[idx], 80).0)
+                .collect()
+        };
+
+        let cached_0 = build_compact_vt_view_with_cache(
+            parser.screen_mut(),
+            0,
+            20,
+            80,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+            Some((7, &mut cache)),
+        )
+        .unwrap();
+        let cached_0_repeat = build_compact_vt_view_with_cache(
+            parser.screen_mut(),
+            0,
+            20,
+            80,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+            Some((7, &mut cache)),
+        )
+        .unwrap();
+        let uncached_0 = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            20,
+            80,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(collect(&cached_0), collect(&uncached_0));
+        assert_eq!(collect(&cached_0_repeat), collect(&uncached_0));
+
+        parser.screen_mut().set_scrollback(80);
+        let cached_sb = build_compact_vt_view_with_cache(
+            parser.screen_mut(),
+            0,
+            20,
+            80,
+            80,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+            Some((7, &mut cache)),
+        )
+        .unwrap();
+        let uncached_sb = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            20,
+            80,
+            80,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(collect(&cached_sb), collect(&uncached_sb));
+        parser.screen_mut().set_scrollback(0);
+
+        parser.process(b"\r\nAnswer line after mutation\r\n");
+        for i in 0..8 {
+            parser.process(format!("● Tail step {i}\r\n").as_bytes());
+        }
+        parser.process(b"\xe2\x9d\xaf ");
+        let cached_v8 = build_compact_vt_view_with_cache(
+            parser.screen_mut(),
+            0,
+            20,
+            80,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+            Some((8, &mut cache)),
+        )
+        .unwrap();
+        let uncached_v8 = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            20,
+            80,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(collect(&cached_v8), collect(&uncached_v8));
     }
 }

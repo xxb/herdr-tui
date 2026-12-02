@@ -4712,8 +4712,9 @@ pub(crate) struct CodeFenceMarker {
     pub len: u8,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CodeFenceState {
+    #[default]
     None,
     Open(CodeFenceMarker),
     OpenAny,
@@ -5114,219 +5115,235 @@ fn detect_eink_diff_rows(
     detect_diff_rows_with_mask_on_grid(screen, rows, cols).highlights
 }
 
-pub(crate) fn detect_diff_rows_with_mask_on_grid<G: VtGridLike>(
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DiffScanState {
+    pub in_diff_context: bool,
+    pub in_uncolored_hunk: bool,
+    pub hunk_base_col: Option<u16>,
+    pub hunk_remaining: Option<(usize, usize)>,
+    pub prev_wrapped: bool,
+    pub prev_protected: bool,
+    pub prev_highlight: Option<EinkDiffRowHighlight>,
+}
+
+fn step_diff_row_inner<G: VtGridLike>(
     screen: &G,
+    r: u16,
     rows: u16,
     cols: u16,
-) -> DetectedDiffRows {
-    let mut out: Vec<Option<EinkDiffRowHighlight>> = vec![None; usize::from(rows)];
-    let mut protected = vec![false; usize::from(rows)];
-    let mut in_diff_context = false;
-    let mut in_uncolored_hunk = false;
-    let mut hunk_base_col: Option<u16> = None;
-    let mut hunk_remaining: Option<(usize, usize)> = None;
+    state: &mut DiffScanState,
+) -> (Option<EinkDiffRowHighlight>, bool) {
+    if state.prev_wrapped && state.prev_protected {
+        let hl = state.prev_highlight.map(|prev| EinkDiffRowHighlight {
+            kind: prev.kind,
+            marker_start_col: 0,
+            marker_end_col_excl: 0,
+            side_bar_col: None,
+            force_paper_bg: true,
+        });
+        return (hl, true);
+    }
 
-    for r in 0..rows {
-        if r > 0 && screen.row_wrapped(r - 1) && protected[usize::from(r - 1)] {
-            protected[usize::from(r)] = true;
-            if let Some(prev) = out[usize::from(r - 1)] {
-                out[usize::from(r)] = Some(EinkDiffRowHighlight {
-                    kind: prev.kind,
-                    marker_start_col: 0,
-                    marker_end_col_excl: 0,
-                    side_bar_col: None,
-                    force_paper_bg: true,
-                });
+    let mut c = 0u16;
+    let mut colored_bar: Option<(u16, DiffHue)> = None;
+    while c < cols && vt_cell_ascii_byte(screen, r, c) == Some(b' ') {
+        c += 1;
+    }
+    if c < cols {
+        if let Some(cell) = screen.cell(r, c) {
+            let sym = if cell.has_contents() {
+                cell.contents()
+            } else {
+                ""
+            };
+            if is_diff_box_border_sym(sym) {
+                let hue = classify_vt_diff_hue(cell.fgcolor(), false)
+                    .or_else(|| classify_vt_diff_hue(cell.bgcolor(), true));
+                if is_diff_thick_bar_sym(sym) {
+                    if let Some(h @ (DiffHue::Red | DiffHue::Green)) = hue {
+                        colored_bar = Some((c, h));
+                    }
+                }
+                c += 1;
+                while c < cols && vt_cell_ascii_byte(screen, r, c) == Some(b' ') {
+                    c += 1;
+                }
             }
-            continue;
         }
+    }
 
-        let mut c = 0u16;
-        let mut colored_bar: Option<(u16, DiffHue)> = None;
+    let pre_num_col = c;
+    // Skip up to two optional line-number tokens (`123`, `123:`, `123 │`, `10  11 │`).
+    for _ in 0..2 {
+        let saved = c;
+        let mut digits = 0u16;
+        while c < cols
+            && digits < 6
+            && vt_cell_ascii_byte(screen, r, c).is_some_and(|b| b.is_ascii_digit())
+        {
+            digits += 1;
+            c += 1;
+        }
+        if digits == 0 {
+            c = saved;
+            break;
+        }
+        let mut after_num = c;
+        let mut had_sep = false;
+        if c < cols {
+            let mut scan = c;
+            while scan < cols && vt_cell_ascii_byte(screen, r, scan) == Some(b' ') {
+                scan += 1;
+            }
+            if scan < cols {
+                let sep_cell = screen.cell(r, scan);
+                let sep = sep_cell.as_ref().map_or("", |cell| cell.contents());
+                if matches!(sep, ":" | "|" | "│") {
+                    c = scan + 1;
+                    after_num = c;
+                    had_sep = true;
+                }
+            }
+        }
         while c < cols && vt_cell_ascii_byte(screen, r, c) == Some(b' ') {
             c += 1;
         }
-        if c < cols {
-            if let Some(cell) = screen.cell(r, c) {
-                let sym = if cell.has_contents() {
-                    cell.contents()
-                } else {
-                    ""
-                };
-                if is_diff_box_border_sym(sym) {
-                    let hue = classify_vt_diff_hue(cell.fgcolor(), false)
-                        .or_else(|| classify_vt_diff_hue(cell.bgcolor(), true));
-                    if is_diff_thick_bar_sym(sym) {
-                        if let Some(h @ (DiffHue::Red | DiffHue::Green)) = hue {
-                            colored_bar = Some((c, h));
-                        }
-                    }
-                    c += 1;
-                    while c < cols && vt_cell_ascii_byte(screen, r, c) == Some(b' ') {
-                        c += 1;
-                    }
-                }
-            }
+        let next_b = vt_cell_ascii_byte(screen, r, c);
+        if !had_sep && c == after_num && !matches!(next_b, Some(b'+') | Some(b'-')) {
+            c = saved;
+            break;
         }
+    }
 
-        let pre_num_col = c;
-        // Skip up to two optional line-number tokens (`123`, `123:`, `123 │`, `10  11 │`).
-        for _ in 0..2 {
-            let saved = c;
-            let mut digits = 0u16;
-            while c < cols
-                && digits < 6
-                && vt_cell_ascii_byte(screen, r, c).is_some_and(|b| b.is_ascii_digit())
-            {
-                digits += 1;
-                c += 1;
-            }
-            if digits == 0 {
-                c = saved;
-                break;
-            }
-            let mut after_num = c;
-            let mut had_sep = false;
-            if c < cols {
-                let mut scan = c;
-                while scan < cols && vt_cell_ascii_byte(screen, r, scan) == Some(b' ') {
-                    scan += 1;
-                }
-                if scan < cols {
-                    let sep_cell = screen.cell(r, scan);
-                    let sep = sep_cell.as_ref().map_or("", |cell| cell.contents());
-                    if matches!(sep, ":" | "|" | "│") {
-                        c = scan + 1;
-                        after_num = c;
-                        had_sep = true;
-                    }
-                }
-            }
-            while c < cols && vt_cell_ascii_byte(screen, r, c) == Some(b' ') {
-                c += 1;
-            }
-            let next_b = vt_cell_ascii_byte(screen, r, c);
-            if !had_sep && c == after_num && !matches!(next_b, Some(b'+') | Some(b'-')) {
-                c = saved;
-                break;
-            }
-        }
-
-        if c >= cols {
-            if let Some((bc, hue)) = colored_bar {
-                let kind = match hue {
-                    DiffHue::Green => EinkDiffRowKind::Add,
-                    DiffHue::Red => EinkDiffRowKind::Remove,
-                    DiffHue::BlueCyan => EinkDiffRowKind::Hunk,
-                };
-                in_diff_context = true;
-                in_uncolored_hunk = false;
-                hunk_base_col = None;
-                hunk_remaining = None;
-                protected[usize::from(r)] = true;
-                out[usize::from(r)] = Some(EinkDiffRowHighlight {
+    if c >= cols {
+        if let Some((bc, hue)) = colored_bar {
+            let kind = match hue {
+                DiffHue::Green => EinkDiffRowKind::Add,
+                DiffHue::Red => EinkDiffRowKind::Remove,
+                DiffHue::BlueCyan => EinkDiffRowKind::Hunk,
+            };
+            state.in_diff_context = true;
+            state.in_uncolored_hunk = false;
+            state.hunk_base_col = None;
+            state.hunk_remaining = None;
+            return (
+                Some(EinkDiffRowHighlight {
                     kind,
                     marker_start_col: bc,
                     marker_end_col_excl: bc + 1,
                     side_bar_col: None,
                     force_paper_bg: true,
-                });
-            } else if in_uncolored_hunk {
-                if hunk_remaining == Some((0, 0)) {
-                    in_uncolored_hunk = false;
-                    hunk_base_col = None;
-                    hunk_remaining = None;
-                    in_diff_context = false;
-                } else {
-                    protected[usize::from(r)] = true;
-                    if let Some((old_r, new_r)) = hunk_remaining {
-                        hunk_remaining = Some((old_r.saturating_sub(1), new_r.saturating_sub(1)));
-                    }
-                }
+                }),
+                true,
+            );
+        } else if state.in_uncolored_hunk {
+            if state.hunk_remaining == Some((0, 0)) {
+                state.in_uncolored_hunk = false;
+                state.hunk_base_col = None;
+                state.hunk_remaining = None;
+                state.in_diff_context = false;
+                return (None, false);
             } else {
-                in_diff_context = false;
+                if let Some((old_r, new_r)) = state.hunk_remaining {
+                    state.hunk_remaining = Some((old_r.saturating_sub(1), new_r.saturating_sub(1)));
+                }
+                return (None, true);
             }
-            continue;
+        } else {
+            state.in_diff_context = false;
+            return (None, false);
         }
+    }
 
+    let first_b = vt_cell_ascii_byte(screen, r, c);
+    let need_tail = matches!(first_b, Some(b'd' | b'@' | b'-' | b'+'))
+        || ((state.in_diff_context || state.in_uncolored_hunk)
+            && matches!(
+                first_b,
+                Some(b'i' | b'n' | b'd' | b'o' | b'r' | b's' | b'c' | b'B')
+            ));
+    let tail_ascii = if need_tail {
         let probe_end = (c + 64).min(cols);
-        let tail_ascii = vt_row_ascii_slice(screen, r, c, probe_end);
-        let trimmed_end_tail = tail_ascii.trim_end();
+        vt_row_ascii_slice(screen, r, c, probe_end)
+    } else {
+        String::new()
+    };
+    let trimmed_end_tail = tail_ascii.trim_end();
 
-        if trimmed_end_tail.starts_with("diff --git ") || trimmed_end_tail.starts_with("diff -u ") {
-            in_diff_context = true;
-            in_uncolored_hunk = false;
-            hunk_base_col = None;
-            hunk_remaining = None;
-            protected[usize::from(r)] = true;
-            continue;
-        }
+    if trimmed_end_tail.starts_with("diff --git ") || trimmed_end_tail.starts_with("diff -u ") {
+        state.in_diff_context = true;
+        state.in_uncolored_hunk = false;
+        state.hunk_base_col = None;
+        state.hunk_remaining = None;
+        return (None, true);
+    }
 
-        if let Some(rest) = trimmed_end_tail.strip_prefix("@@ ") {
-            if let Some(close_rel) = rest.find(" @@") {
-                let marker_cell_hue = screen.cell(r, c).and_then(|cell| {
-                    classify_vt_diff_hue(cell.fgcolor(), false)
-                        .or_else(|| classify_vt_diff_hue(cell.bgcolor(), true))
-                });
-                if marker_cell_hue == Some(DiffHue::BlueCyan)
-                    || looks_like_unified_hunk_header(trimmed_end_tail)
-                {
-                    let inner_w = rest[..close_rel].width() as u16;
-                    let end_col = (c + 3 + inner_w + 3).min(cols);
-                    in_diff_context = true;
-                    in_uncolored_hunk = true;
-                    hunk_base_col = Some(c);
-                    hunk_remaining = parse_unified_hunk_counts(rest[..close_rel].trim());
-                    protected[usize::from(r)] = true;
-                    out[usize::from(r)] = Some(EinkDiffRowHighlight {
+    if let Some(rest) = trimmed_end_tail.strip_prefix("@@ ") {
+        if let Some(close_rel) = rest.find(" @@") {
+            let marker_cell_hue = screen.cell(r, c).and_then(|cell| {
+                classify_vt_diff_hue(cell.fgcolor(), false)
+                    .or_else(|| classify_vt_diff_hue(cell.bgcolor(), true))
+            });
+            if marker_cell_hue == Some(DiffHue::BlueCyan)
+                || looks_like_unified_hunk_header(trimmed_end_tail)
+            {
+                let inner_w = rest[..close_rel].width() as u16;
+                let end_col = (c + 3 + inner_w + 3).min(cols);
+                state.in_diff_context = true;
+                state.in_uncolored_hunk = true;
+                state.hunk_base_col = Some(c);
+                state.hunk_remaining = parse_unified_hunk_counts(rest[..close_rel].trim());
+                return (
+                    Some(EinkDiffRowHighlight {
                         kind: EinkDiffRowKind::Hunk,
                         marker_start_col: c,
                         marker_end_col_excl: end_col,
                         side_bar_col: None,
                         force_paper_bg: true,
-                    });
-                    continue;
-                }
+                    }),
+                    true,
+                );
             }
         }
+    }
 
-        if trimmed_end_tail.starts_with("--- ") || trimmed_end_tail.starts_with("+++ ") {
-            let is_add_hdr = trimmed_end_tail.starts_with("+++ ");
-            let rest = trimmed_end_tail[4..].trim();
-            let decorative_banner = is_decorative_banner_tail(rest);
-            let paired_next_add = !is_add_hdr
-                && r + 1 < rows
-                && !rest.is_empty()
-                && !decorative_banner
-                && vt_row_ascii_slice(screen, r + 1, c, (c + 8).min(cols)).starts_with("+++ ");
-            let paired_next_hunk = paired_next_add
-                && r + 2 < rows
-                && vt_row_ascii_slice(screen, r + 2, c, (c + 8).min(cols)).starts_with("@@ ");
-            let has_path_shape = !rest.is_empty()
-                && !decorative_banner
-                && (!in_uncolored_hunk
-                    && (rest.starts_with("a/")
-                        || rest.starts_with("b/")
-                        || rest.starts_with("/dev/null")
-                        || paired_next_add
-                        || in_diff_context)
-                    || paired_next_hunk);
-            let marker_hue = screen.cell(r, c).and_then(|cell| {
-                classify_vt_diff_hue(cell.fgcolor(), false)
-                    .or_else(|| classify_vt_diff_hue(cell.bgcolor(), true))
-            });
-            let color_matches = if is_add_hdr {
-                marker_hue == Some(DiffHue::Green)
-            } else {
-                marker_hue == Some(DiffHue::Red)
-            };
-            if (!in_uncolored_hunk && color_matches) || has_path_shape {
-                in_diff_context = true;
-                in_uncolored_hunk = false;
-                hunk_base_col = None;
-                hunk_remaining = None;
-                protected[usize::from(r)] = true;
-                out[usize::from(r)] = Some(EinkDiffRowHighlight {
+    if trimmed_end_tail.starts_with("--- ") || trimmed_end_tail.starts_with("+++ ") {
+        let is_add_hdr = trimmed_end_tail.starts_with("+++ ");
+        let rest = trimmed_end_tail[4..].trim();
+        let decorative_banner = is_decorative_banner_tail(rest);
+        let paired_next_add = !is_add_hdr
+            && r + 1 < rows
+            && !rest.is_empty()
+            && !decorative_banner
+            && vt_row_ascii_slice(screen, r + 1, c, (c + 8).min(cols)).starts_with("+++ ");
+        let paired_next_hunk = paired_next_add
+            && r + 2 < rows
+            && vt_row_ascii_slice(screen, r + 2, c, (c + 8).min(cols)).starts_with("@@ ");
+        let has_path_shape = !rest.is_empty()
+            && !decorative_banner
+            && (!state.in_uncolored_hunk
+                && (rest.starts_with("a/")
+                    || rest.starts_with("b/")
+                    || rest.starts_with("/dev/null")
+                    || paired_next_add
+                    || state.in_diff_context)
+                || paired_next_hunk);
+        let marker_hue = screen.cell(r, c).and_then(|cell| {
+            classify_vt_diff_hue(cell.fgcolor(), false)
+                .or_else(|| classify_vt_diff_hue(cell.bgcolor(), true))
+        });
+        let color_matches = if is_add_hdr {
+            marker_hue == Some(DiffHue::Green)
+        } else {
+            marker_hue == Some(DiffHue::Red)
+        };
+        if (!state.in_uncolored_hunk && color_matches) || has_path_shape {
+            state.in_diff_context = true;
+            state.in_uncolored_hunk = false;
+            state.hunk_base_col = None;
+            state.hunk_remaining = None;
+            return (
+                Some(EinkDiffRowHighlight {
                     kind: if is_add_hdr {
                         EinkDiffRowKind::Add
                     } else {
@@ -5336,76 +5353,75 @@ pub(crate) fn detect_diff_rows_with_mask_on_grid<G: VtGridLike>(
                     marker_end_col_excl: (c + 3).min(cols),
                     side_bar_col: colored_bar.map(|(bc, _)| bc),
                     force_paper_bg: true,
-                });
-                continue;
-            }
+                }),
+                true,
+            );
         }
+    }
 
-        let marker_byte = vt_cell_ascii_byte(screen, r, c);
-        if matches!(marker_byte, Some(b'+') | Some(b'-')) {
-            let is_add = marker_byte == Some(b'+');
-            let want_hue = if is_add { DiffHue::Green } else { DiffHue::Red };
-            let next_byte = if c + 1 < cols {
-                vt_cell_ascii_byte(screen, r, c + 1)
-            } else {
-                None
-            };
-            let same_next = next_byte == marker_byte;
-            let all_marker_rule = same_next
-                && trimmed_end_tail
-                    .chars()
-                    .all(|ch| ch == if is_add { '+' } else { '-' } || ch.is_whitespace());
-            let decorative_banner = trimmed_end_tail
-                .get(4..)
-                .is_some_and(|s| is_decorative_banner_tail(s.trim()));
+    if matches!(first_b, Some(b'+') | Some(b'-')) {
+        let is_add = first_b == Some(b'+');
+        let want_hue = if is_add { DiffHue::Green } else { DiffHue::Red };
+        let next_byte = if c + 1 < cols {
+            vt_cell_ascii_byte(screen, r, c + 1)
+        } else {
+            None
+        };
+        let same_next = next_byte == first_b;
+        let all_marker_rule = same_next
+            && trimmed_end_tail
+                .chars()
+                .all(|ch| ch == if is_add { '+' } else { '-' } || ch.is_whitespace());
+        let decorative_banner = trimmed_end_tail
+            .get(4..)
+            .is_some_and(|s| is_decorative_banner_tail(s.trim()));
 
-            let cell_opt = screen.cell(r, c);
-            let fg_hue = cell_opt
-                .as_ref()
-                .and_then(|cell| classify_vt_diff_hue(cell.fgcolor(), false));
-            let bg_hue = cell_opt
-                .as_ref()
-                .and_then(|cell| classify_vt_diff_hue(cell.bgcolor(), true));
-            let bar_matches = colored_bar.is_some_and(|(_, h)| h == want_hue);
-            let color_matches = fg_hue == Some(want_hue) || bg_hue == Some(want_hue) || bar_matches;
-            let uncolored_ok = in_uncolored_hunk
-                && hunk_base_col == Some(c)
-                && hunk_remaining != Some((0, 0))
-                && fg_hue.is_none()
-                && bg_hue.is_none();
-            let prev_was_diff = r > 0
-                && matches!(
-                    out[usize::from(r - 1)].map(|d| d.kind),
-                    Some(EinkDiffRowKind::Add | EinkDiffRowKind::Remove)
-                );
+        let cell_opt = screen.cell(r, c);
+        let fg_hue = cell_opt
+            .as_ref()
+            .and_then(|cell| classify_vt_diff_hue(cell.fgcolor(), false));
+        let bg_hue = cell_opt
+            .as_ref()
+            .and_then(|cell| classify_vt_diff_hue(cell.bgcolor(), true));
+        let bar_matches = colored_bar.is_some_and(|(_, h)| h == want_hue);
+        let color_matches = fg_hue == Some(want_hue) || bg_hue == Some(want_hue) || bar_matches;
+        let uncolored_ok = state.in_uncolored_hunk
+            && state.hunk_base_col == Some(c)
+            && state.hunk_remaining != Some((0, 0))
+            && fg_hue.is_none()
+            && bg_hue.is_none();
+        let prev_was_diff = matches!(
+            state.prev_highlight.map(|d| d.kind),
+            Some(EinkDiffRowKind::Add | EinkDiffRowKind::Remove)
+        );
 
-            let confirmed = if same_next {
-                let uncolored_double_in_hunk = uncolored_ok
-                    && !decorative_banner
-                    && (!all_marker_rule || trimmed_end_tail.len() >= 4);
-                let colored_double = color_matches
-                    && (in_diff_context || prev_was_diff)
-                    && (!all_marker_rule || in_uncolored_hunk);
-                uncolored_double_in_hunk || colored_double
-            } else {
-                color_matches || uncolored_ok
-            };
+        let confirmed = if same_next {
+            let uncolored_double_in_hunk = uncolored_ok
+                && !decorative_banner
+                && (!all_marker_rule || trimmed_end_tail.len() >= 4);
+            let colored_double = color_matches
+                && (state.in_diff_context || prev_was_diff)
+                && (!all_marker_rule || state.in_uncolored_hunk);
+            uncolored_double_in_hunk || colored_double
+        } else {
+            color_matches || uncolored_ok
+        };
 
-            if confirmed {
-                in_diff_context = true;
-                if hunk_base_col != Some(c) {
-                    in_uncolored_hunk = false;
-                    hunk_base_col = None;
-                    hunk_remaining = None;
-                } else if let Some((old_r, new_r)) = hunk_remaining {
-                    hunk_remaining = Some(if is_add {
-                        (old_r, new_r.saturating_sub(1))
-                    } else {
-                        (old_r.saturating_sub(1), new_r)
-                    });
-                }
-                protected[usize::from(r)] = true;
-                out[usize::from(r)] = Some(EinkDiffRowHighlight {
+        if confirmed {
+            state.in_diff_context = true;
+            if state.hunk_base_col != Some(c) {
+                state.in_uncolored_hunk = false;
+                state.hunk_base_col = None;
+                state.hunk_remaining = None;
+            } else if let Some((old_r, new_r)) = state.hunk_remaining {
+                state.hunk_remaining = Some(if is_add {
+                    (old_r, new_r.saturating_sub(1))
+                } else {
+                    (old_r.saturating_sub(1), new_r)
+                });
+            }
+            return (
+                Some(EinkDiffRowHighlight {
                     kind: if is_add {
                         EinkDiffRowKind::Add
                     } else {
@@ -5415,19 +5431,20 @@ pub(crate) fn detect_diff_rows_with_mask_on_grid<G: VtGridLike>(
                     marker_end_col_excl: c + 1,
                     side_bar_col: colored_bar.map(|(bc, _)| bc),
                     force_paper_bg: true,
-                });
-                continue;
-            }
+                }),
+                true,
+            );
         }
+    }
 
-        if let Some((bc, hue)) = colored_bar {
-            if matches!(hue, DiffHue::Green | DiffHue::Red) {
-                in_diff_context = true;
-                in_uncolored_hunk = false;
-                hunk_base_col = None;
-                hunk_remaining = None;
-                protected[usize::from(r)] = true;
-                out[usize::from(r)] = Some(EinkDiffRowHighlight {
+    if let Some((bc, hue)) = colored_bar {
+        if matches!(hue, DiffHue::Green | DiffHue::Red) {
+            state.in_diff_context = true;
+            state.in_uncolored_hunk = false;
+            state.hunk_base_col = None;
+            state.hunk_remaining = None;
+            return (
+                Some(EinkDiffRowHighlight {
                     kind: if hue == DiffHue::Green {
                         EinkDiffRowKind::Add
                     } else {
@@ -5437,43 +5454,84 @@ pub(crate) fn detect_diff_rows_with_mask_on_grid<G: VtGridLike>(
                     marker_end_col_excl: bc + 1,
                     side_bar_col: None,
                     force_paper_bg: true,
-                });
-                continue;
-            }
-        }
-
-        if in_uncolored_hunk {
-            let base_byte = hunk_base_col
-                .filter(|&bc| pre_num_col >= bc)
-                .and_then(|bc| vt_cell_ascii_byte(screen, r, bc));
-            if base_byte == Some(b'\\') {
-                protected[usize::from(r)] = true;
-            } else if base_byte == Some(b' ') && hunk_remaining != Some((0, 0)) {
-                protected[usize::from(r)] = true;
-                if let Some((old_r, new_r)) = hunk_remaining {
-                    hunk_remaining = Some((old_r.saturating_sub(1), new_r.saturating_sub(1)));
-                }
-            } else {
-                in_uncolored_hunk = false;
-                hunk_base_col = None;
-                hunk_remaining = None;
-                if is_diff_metadata_line(trimmed_end_tail) {
-                    protected[usize::from(r)] = true;
-                } else {
-                    in_diff_context = false;
-                }
-            }
-        } else if in_diff_context && is_diff_metadata_line(trimmed_end_tail) {
-            protected[usize::from(r)] = true;
-        } else if !is_diff_metadata_line(trimmed_end_tail) {
-            in_diff_context = false;
+                }),
+                true,
+            );
         }
     }
 
+    let mut row_prot = false;
+    if state.in_uncolored_hunk {
+        let base_byte = state
+            .hunk_base_col
+            .filter(|&bc| pre_num_col >= bc)
+            .and_then(|bc| vt_cell_ascii_byte(screen, r, bc));
+        if base_byte == Some(b'\\') {
+            row_prot = true;
+        } else if base_byte == Some(b' ') && state.hunk_remaining != Some((0, 0)) {
+            row_prot = true;
+            if let Some((old_r, new_r)) = state.hunk_remaining {
+                state.hunk_remaining = Some((old_r.saturating_sub(1), new_r.saturating_sub(1)));
+            }
+        } else {
+            state.in_uncolored_hunk = false;
+            state.hunk_base_col = None;
+            state.hunk_remaining = None;
+            if is_diff_metadata_line(trimmed_end_tail) {
+                row_prot = true;
+            } else {
+                state.in_diff_context = false;
+            }
+        }
+    } else if state.in_diff_context && is_diff_metadata_line(trimmed_end_tail) {
+        row_prot = true;
+    } else if !is_diff_metadata_line(trimmed_end_tail) {
+        state.in_diff_context = false;
+    }
+
+    (None, row_prot)
+}
+
+pub(crate) fn step_diff_row_state<G: VtGridLike>(
+    screen: &G,
+    r: u16,
+    rows: u16,
+    cols: u16,
+    state: &mut DiffScanState,
+) -> (Option<EinkDiffRowHighlight>, bool) {
+    let (row_hl, row_prot) = step_diff_row_inner(screen, r, rows, cols, state);
+    state.prev_wrapped = screen.row_wrapped(r);
+    state.prev_protected = row_prot;
+    state.prev_highlight = row_hl;
+    (row_hl, row_prot)
+}
+
+pub(crate) fn detect_diff_rows_with_mask_on_grid_with_initial<G: VtGridLike>(
+    screen: &G,
+    rows: u16,
+    cols: u16,
+    initial: DiffScanState,
+) -> DetectedDiffRows {
+    let mut highlights = vec![None; usize::from(rows)];
+    let mut protected = vec![false; usize::from(rows)];
+    let mut state = initial;
+    for r in 0..rows {
+        let (hl, prot) = step_diff_row_state(screen, r, rows, cols, &mut state);
+        highlights[usize::from(r)] = hl;
+        protected[usize::from(r)] = prot;
+    }
     DetectedDiffRows {
-        highlights: out,
+        highlights,
         protected,
     }
+}
+
+pub(crate) fn detect_diff_rows_with_mask_on_grid<G: VtGridLike>(
+    screen: &G,
+    rows: u16,
+    cols: u16,
+) -> DetectedDiffRows {
+    detect_diff_rows_with_mask_on_grid_with_initial(screen, rows, cols, DiffScanState::default())
 }
 
 fn resolve_eink_vt_bg<C: VtCellLike>(cell: &C) -> Color {

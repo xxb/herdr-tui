@@ -12,7 +12,9 @@ mod wire;
 
 pub(crate) const BUILD_VERSION: &str = env!("HCT_BUILD_VERSION");
 
-use crate::compact::{build_compact_vt_view, CompactVtView};
+use crate::compact::{
+    build_compact_vt_view, build_compact_vt_view_with_cache, CompactPrefixCache, CompactVtView,
+};
 use crate::core::{CoreClient, CoreMessage};
 use crate::keys::{
     encode_key_event, is_prefix_key, match_direct_action, match_prefix_action, prefix_bytes,
@@ -595,6 +597,7 @@ struct AttachedTerminal {
     main_scroll_top: u16,
     vt_seq: u64,
     cached_viewport_fence: Option<(u64, usize, u16, u16, bool)>,
+    compact_prefix_cache: CompactPrefixCache,
 }
 
 const VIEWPORT_FENCE_LOOKBACK: usize = 200;
@@ -655,6 +658,7 @@ impl AttachedTerminal {
             main_scroll_top: 0,
             vt_seq: 0,
             cached_viewport_fence: None,
+            compact_prefix_cache: CompactPrefixCache::default(),
         }
     }
 
@@ -667,6 +671,7 @@ impl AttachedTerminal {
         self.main_scroll_top = 0;
         self.dropped_wide_at_margin = false;
         self.cached_viewport_fence = None;
+        self.compact_prefix_cache.clear();
         self.parser.set_size(non_zero_u16(rows), non_zero_u16(cols));
     }
 
@@ -4788,7 +4793,7 @@ fn promote_due_pty_dirty_with_timestamps(
                 att.apply_scrollback_and_viewport_row_start(term_rect.height, scrollback_offset);
             let compact_snap =
                 if compact_mode && is_active_agent && !att.parser.screen().alternate_screen() {
-                    built_compact_view = build_compact_vt_view(
+                    built_compact_view = build_compact_vt_view_with_cache(
                         att.parser.screen_mut(),
                         row_start,
                         term_rect.height,
@@ -4800,6 +4805,7 @@ fn promote_due_pty_dirty_with_timestamps(
                         allow_tail_fallback && *scrollback_offset == 0,
                         now_secs,
                         utc_offset_secs,
+                        Some((att.vt_seq, &mut att.compact_prefix_cache)),
                     );
                     built_compact_view.as_ref().map(|cv| {
                         build_compact_eink_screen_snapshot(cv, *scrollback_offset, eink_color)
@@ -7071,7 +7077,7 @@ fn run_app_loop(
                         .as_ref()
                         .and_then(|a| attached_map.get_mut(a))
                         .and_then(|att| {
-                            build_compact_vt_view(
+                            build_compact_vt_view_with_cache(
                                 att.parser.screen_mut(),
                                 active_row_start,
                                 term_rect.height,
@@ -7083,6 +7089,7 @@ fn run_app_loop(
                                 allow_vt_tail_fallback && scrollback_offset == 0,
                                 now_secs_pre,
                                 utc_offset_pre,
+                                Some((att.vt_seq, &mut att.compact_prefix_cache)),
                             )
                         })
                 })
