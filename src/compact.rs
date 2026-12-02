@@ -11,13 +11,15 @@ use crate::timestamps::{
     ScreenLogicalLine, VtTimestampOverlay,
 };
 use crate::ui::{
-    detect_diff_rows_on_grid, detect_process_rows_with_class_and_wrap, has_cardinal_neighbor,
-    is_arc_or_box_drawing_char, is_braille_char, vt_row_trimmed_starts_with_fence,
-    EinkDiffRowHighlight, ProcessRowClass, TerminalSelection, VtCellLike, VtGridLike,
+    advance_code_fence_state, detect_diff_rows_with_mask_on_grid,
+    detect_process_rows_with_class_and_wrap, has_cardinal_neighbor, is_arc_or_box_drawing_char,
+    is_braille_char, vt_row_fence_line, CodeFenceState, DetectedDiffRows, EinkDiffRowHighlight,
+    ProcessRowClass, TerminalSelection, VtCellLike, VtGridLike,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const COMPACT_LOOKBACK_ROWS: usize = 240;
+const MAX_COMPACT_HARVEST_ROWS: usize = u16::MAX as usize;
 
 const FLAG_BOLD: u16 = 1 << 0;
 const FLAG_ITALIC: u16 = 1 << 1;
@@ -468,8 +470,8 @@ fn scan_initial_fence_range(
     total_sb: usize,
     scr_rows: u16,
     cols: u16,
-) -> (bool, bool) {
-    let mut in_code_fence = false;
+) -> (CodeFenceState, bool) {
+    let mut code_fence = CodeFenceState::None;
     let mut prev_wrapped = false;
     let mut cur_abs = start_abs;
     let scr_rows_usize = usize::from(scr_rows);
@@ -486,14 +488,14 @@ fn scan_initial_fence_range(
         screen.set_scrollback(sb);
         for off in 0..take {
             let r = r_start + (off as u16);
-            if !prev_wrapped && vt_row_trimmed_starts_with_fence(screen, r, cols) {
-                in_code_fence = !in_code_fence;
+            if !prev_wrapped {
+                advance_code_fence_state(&mut code_fence, vt_row_fence_line(screen, r, cols));
             }
             prev_wrapped = screen.row_wrapped(r);
         }
         cur_abs += take;
     }
-    (in_code_fence, prev_wrapped)
+    (code_fence, prev_wrapped)
 }
 
 fn harvest_grid_range(
@@ -605,6 +607,99 @@ fn build_logical_lines_for_compact(rows: &[CompactVisualRow], cols: u16) -> Vec<
     out
 }
 
+fn find_process_chain_end(
+    grid: &CapturedGrid,
+    proc_class: &[ProcessRowClass],
+    start: usize,
+    protect_cursor: bool,
+    cur_row: u16,
+) -> usize {
+    let total_rows = grid.rows.len();
+    let mut end = start;
+    while end + 1 < total_rows {
+        if proc_class[end + 1] != ProcessRowClass::None {
+            end += 1;
+        } else if grid.rows[end + 1].is_safe_blank
+            && !(protect_cursor && grid.rows[end + 1].live_scr_row == Some(cur_row))
+            && end + 2 < total_rows
+            && proc_class[end + 2] != ProcessRowClass::None
+        {
+            // Bridge at most one safe blank separator row strictly between process rows.
+            end += 2;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn count_compacted_rows(
+    grid: &CapturedGrid,
+    proc_class: &[ProcessRowClass],
+    bottom_rel_idx: usize,
+    protect_cursor: bool,
+    cur_row: u16,
+) -> (usize, Option<usize>) {
+    let total_rows = grid.rows.len();
+    let mut total_vis = 0usize;
+    let mut bottom_vis_idx = None;
+    let mut i = 0usize;
+    while i < total_rows {
+        if proc_class[i] == ProcessRowClass::None {
+            if i == bottom_rel_idx {
+                bottom_vis_idx = Some(total_vis);
+            }
+            total_vis += 1;
+            i += 1;
+        } else {
+            let end = find_process_chain_end(grid, proc_class, i, protect_cursor, cur_row);
+            if bottom_rel_idx >= i && bottom_rel_idx <= end {
+                bottom_vis_idx = Some(total_vis);
+            }
+            total_vis += 1;
+            i = end + 1;
+        }
+    }
+    (total_vis, bottom_vis_idx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_harvested_grid(
+    screen: &mut vt100::Screen,
+    grid: &CapturedGrid,
+    lookback_start: usize,
+    total_sb: usize,
+    scr_rows: u16,
+    eff_cols: u16,
+    protect_cursor: bool,
+    cur_row: u16,
+) -> (Vec<ProcessRowClass>, DetectedDiffRows) {
+    let (initial_code_fence, initial_prev_wrapped) = if lookback_start > 0 {
+        scan_initial_fence_range(screen, 0, lookback_start, total_sb, scr_rows, eff_cols)
+    } else {
+        (CodeFenceState::None, false)
+    };
+    let grid_rows = u16::try_from(grid.rows.len()).unwrap_or(u16::MAX);
+    let mut proc_class = detect_process_rows_with_class_and_wrap(
+        grid,
+        grid_rows,
+        eff_cols,
+        initial_code_fence,
+        initial_prev_wrapped,
+    );
+    let detected_diff = detect_diff_rows_with_mask_on_grid(grid, grid_rows, eff_cols);
+
+    for (i, cls) in proc_class.iter_mut().enumerate().take(grid.rows.len()) {
+        if protect_cursor && grid.rows[i].live_scr_row == Some(cur_row) {
+            *cls = ProcessRowClass::None;
+        }
+        if detected_diff.protected[i] {
+            *cls = ProcessRowClass::None;
+        }
+    }
+    (proc_class, detected_diff)
+}
+
 /// Builds a compacted view of the active main-screen `vt100::Screen`, collapsing each
 /// contiguous AI process/tool chain into a single live ticker row while pulling earlier
 /// conversation lines from scrollback to fill freed rows.
@@ -648,34 +743,23 @@ pub fn build_compact_vt_view(
 
     let guard = ScrollbackRestoreGuard { screen, orig_sb };
 
+    let eff_rows_usize = usize::from(eff_rows);
     let live_top_abs = total_sb.saturating_sub(orig_sb);
     let view_top_abs = live_top_abs.saturating_add(usize::from(row_start));
     let bottom_abs = view_top_abs
-        .saturating_add(usize::from(eff_rows) - 1)
+        .saturating_add(eff_rows_usize - 1)
         .min(total_timeline - 1);
-    let lookback_rows = usize::from(eff_rows)
+    let initial_lookback = eff_rows_usize
         .saturating_mul(4)
-        .clamp(64, COMPACT_LOOKBACK_ROWS);
-    let lookback_start = view_top_abs.saturating_sub(lookback_rows);
-    let harvest_end = if scrollback_offset > 0 && lookback_start == 0 {
+        .clamp(64, COMPACT_LOOKBACK_ROWS)
+        .min(MAX_COMPACT_HARVEST_ROWS.saturating_sub(eff_rows_usize));
+    let mut lookback_start = view_top_abs.saturating_sub(initial_lookback);
+    let mut harvest_end = if scrollback_offset > 0 && lookback_start == 0 {
         bottom_abs
-            .saturating_add(lookback_rows)
+            .saturating_add(initial_lookback)
             .min(total_timeline - 1)
     } else {
         bottom_abs
-    };
-
-    let (initial_in_code_fence, initial_prev_wrapped) = if lookback_start > 0 {
-        scan_initial_fence_range(
-            guard.screen,
-            0,
-            lookback_start,
-            total_sb,
-            scr_rows,
-            eff_cols,
-        )
-    } else {
-        (false, false)
     };
 
     let mut grid = harvest_grid_range(
@@ -687,13 +771,118 @@ pub fn build_compact_vt_view(
         scr_rows,
         eff_cols,
     );
-    drop(guard);
-
-    let grid_rows = grid.rows.len() as u16;
-    if grid_rows == 0 {
+    if grid.rows.is_empty() {
         return None;
     }
 
+    let protect_cursor = scrollback_offset == 0 && !hide_cursor;
+    let (mut proc_class, mut detected_diff) = classify_harvested_grid(
+        guard.screen,
+        &grid,
+        lookback_start,
+        total_sb,
+        scr_rows,
+        eff_cols,
+        protect_cursor,
+        cur_row,
+    );
+
+    let mut backward_step = initial_lookback.max(64);
+    while lookback_start > 0 {
+        let bottom_rel_idx = bottom_abs.saturating_sub(lookback_start);
+        let (total_vis, bottom_vis_idx) =
+            count_compacted_rows(&grid, &proc_class, bottom_rel_idx, protect_cursor, cur_row);
+        let anchor = bottom_vis_idx.unwrap_or_else(|| total_vis.saturating_sub(1));
+        let win_start = (anchor + 1).saturating_sub(eff_rows_usize);
+        let top_may_continue = win_start == 0
+            || (win_start == 1
+                && grid.rows[0].is_safe_blank
+                && proc_class
+                    .get(1)
+                    .is_some_and(|&c| c != ProcessRowClass::None));
+        if anchor + 1 >= eff_rows_usize && !top_may_continue {
+            break;
+        }
+        let remaining_cap = MAX_COMPACT_HARVEST_ROWS.saturating_sub(grid.rows.len());
+        let want = backward_step.min(lookback_start).min(remaining_cap);
+        if want == 0 {
+            break;
+        }
+        let new_start = lookback_start - want;
+        let mut older = harvest_grid_range(
+            guard.screen,
+            new_start,
+            lookback_start - 1,
+            total_sb,
+            live_top_abs,
+            scr_rows,
+            eff_cols,
+        );
+        older.rows.append(&mut grid.rows);
+        grid.rows = older.rows;
+        lookback_start = new_start;
+        backward_step = backward_step.saturating_mul(2);
+        (proc_class, detected_diff) = classify_harvested_grid(
+            guard.screen,
+            &grid,
+            lookback_start,
+            total_sb,
+            scr_rows,
+            eff_cols,
+            protect_cursor,
+            cur_row,
+        );
+    }
+
+    if scrollback_offset > 0 && lookback_start == 0 {
+        let mut forward_step = initial_lookback.max(64);
+        while harvest_end + 1 < total_timeline {
+            let bottom_rel_idx = bottom_abs.saturating_sub(lookback_start);
+            let (total_vis, _) =
+                count_compacted_rows(&grid, &proc_class, bottom_rel_idx, protect_cursor, cur_row);
+            let bottom_may_continue = total_vis == eff_rows_usize
+                && proc_class
+                    .last()
+                    .is_some_and(|&c| c != ProcessRowClass::None);
+            if total_vis >= eff_rows_usize && !bottom_may_continue {
+                break;
+            }
+            let remaining_cap = MAX_COMPACT_HARVEST_ROWS.saturating_sub(grid.rows.len());
+            let want = forward_step
+                .min(total_timeline - 1 - harvest_end)
+                .min(remaining_cap);
+            if want == 0 {
+                break;
+            }
+            let new_end = harvest_end + want;
+            let mut newer = harvest_grid_range(
+                guard.screen,
+                harvest_end + 1,
+                new_end,
+                total_sb,
+                live_top_abs,
+                scr_rows,
+                eff_cols,
+            );
+            grid.rows.append(&mut newer.rows);
+            harvest_end = new_end;
+            forward_step = forward_step.saturating_mul(2);
+            (proc_class, detected_diff) = classify_harvested_grid(
+                guard.screen,
+                &grid,
+                lookback_start,
+                total_sb,
+                scr_rows,
+                eff_cols,
+                protect_cursor,
+                cur_row,
+            );
+        }
+    }
+
+    drop(guard);
+
+    let grid_rows = u16::try_from(grid.rows.len()).unwrap_or(u16::MAX);
     if eink_mode {
         for r in 0..grid_rows {
             for c in 0..eff_cols {
@@ -703,25 +892,6 @@ pub fn build_compact_vt_view(
                     }
                 }
             }
-        }
-    }
-
-    let mut proc_class = detect_process_rows_with_class_and_wrap(
-        &grid,
-        grid_rows,
-        eff_cols,
-        initial_in_code_fence,
-        initial_prev_wrapped,
-    );
-    let diff_rows = detect_diff_rows_on_grid(&grid, grid_rows, eff_cols);
-
-    let protect_cursor = scrollback_offset == 0 && !hide_cursor;
-    for (i, cls) in proc_class.iter_mut().enumerate().take(grid.rows.len()) {
-        if protect_cursor && grid.rows[i].live_scr_row == Some(cur_row) {
-            *cls = ProcessRowClass::None;
-        }
-        if diff_rows[i].is_some() {
-            *cls = ProcessRowClass::None;
         }
     }
 
@@ -746,7 +916,9 @@ pub fn build_compact_vt_view(
             let live_scr_row = grid.rows[i].live_scr_row;
             let is_safe_blank = grid.rows[i].is_safe_blank;
             let is_blank = grid.rows[i].is_blank;
-            let diff_highlight = keep_diff_highlight.then(|| diff_rows[i]).flatten();
+            let diff_highlight = keep_diff_highlight
+                .then(|| detected_diff.highlights[i])
+                .flatten();
             all_vis.push(CompactVisualRow {
                 cells: std::mem::take(&mut grid.rows[i].cells),
                 is_process: false,
@@ -763,21 +935,7 @@ pub fn build_compact_vt_view(
         }
 
         let start = i;
-        let mut end = i;
-        while end + 1 < total_rows {
-            if proc_class[end + 1] != ProcessRowClass::None {
-                end += 1;
-            } else if grid.rows[end + 1].is_safe_blank
-                && !(protect_cursor && grid.rows[end + 1].live_scr_row == Some(cur_row))
-                && end + 2 < total_rows
-                && proc_class[end + 2] != ProcessRowClass::None
-            {
-                // Bridge at most one safe blank separator row strictly between process rows.
-                end += 2;
-            } else {
-                break;
-            }
-        }
+        let end = find_process_chain_end(&grid, &proc_class, start, protect_cursor, cur_row);
 
         let is_wrap_cont = |j: usize| j > start && grid.rows[j - 1].row_wrapped;
         let logical_lines = (start..=end)
@@ -820,7 +978,6 @@ pub fn build_compact_vt_view(
         i = end + 1;
     }
 
-    let eff_rows_usize = usize::from(eff_rows);
     let anchor = bottom_vis_idx.unwrap_or_else(|| all_vis.len().saturating_sub(1));
     let (win_start, win_end) = if anchor + 1 >= eff_rows_usize {
         (anchor + 1 - eff_rows_usize, anchor + 1)
@@ -1527,6 +1684,193 @@ mod tests {
                 assert!(view.rows[1].diff_highlight.is_none());
             }
             assert_eq!(view.rows[2].cells[0].eink_freeze_spinner(), eink_mode);
+        }
+    }
+
+    #[test]
+    fn expands_harvested_history_past_initial_lookback_to_fill_viewport_and_badge() {
+        let mut parser = vt100::Parser::new(nz(24), nz(80), 400);
+        for i in 0..30 {
+            parser.process(format!("Earlier conversation line {i}\r\n").as_bytes());
+        }
+        for i in 0..150 {
+            parser.process(format!("● Ran {i} command\r\n").as_bytes());
+        }
+        parser.process(b"\xe2\x9d\xaf ");
+
+        let view = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            24,
+            80,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(view.rows.len(), 24);
+        let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
+        assert_eq!(texts[0], "Earlier conversation line 8");
+        assert_eq!(texts[21], "Earlier conversation line 29");
+        assert_eq!(texts[22], "● Ran 149 command [+149]");
+        assert_eq!(texts[23], "❯");
+    }
+
+    #[test]
+    fn expands_truncated_top_chain_when_viewport_is_just_full() {
+        let mut parser = vt100::Parser::new(nz(24), nz(80), 400);
+        for i in 0..10 {
+            parser.process(format!("Earlier msg {i}\r\n").as_bytes());
+        }
+        for i in 0..150 {
+            parser.process(format!("● Ran {i} command\r\n").as_bytes());
+        }
+        for i in 0..22 {
+            parser.process(format!("Live answer row {i}\r\n").as_bytes());
+        }
+        parser.process(b"\xe2\x9d\xaf ");
+
+        let view = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            24,
+            80,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(view.rows.len(), 24);
+        let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
+        assert_eq!(texts[0], "● Ran 149 command [+149]");
+        assert_eq!(texts[1], "Live answer row 0");
+        assert_eq!(texts[22], "Live answer row 21");
+        assert_eq!(texts[23], "❯");
+    }
+
+    #[test]
+    fn protects_tilde_fences_nested_backticks_and_long_retained_tilde_blocks() {
+        let mut parser = vt100::Parser::new(nz(12), nz(80), 600);
+        parser.process(b"~~~markdown\r\n");
+        parser.process(b"```text\r\n");
+        parser.process("Thought for 5s\r\n● Ran 1 command\r\n".as_bytes());
+        parser.process(b"```\r\n");
+        parser.process("Thought for 2s\r\n● Checked 1 file\r\n".as_bytes());
+        parser.process(b"~~~\r\n");
+        parser.process("● Ran 1 command\r\n● Explored 2 files\r\n".as_bytes());
+        parser.process(b"\xe2\x9d\xaf ");
+
+        let view = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            12,
+            80,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
+        assert!(texts.iter().any(|t| t == "Thought for 5s"));
+        assert!(texts.iter().any(|t| t == "● Ran 1 command"));
+        assert!(texts.iter().any(|t| t == "Thought for 2s"));
+        assert!(texts.iter().any(|t| t == "● Checked 1 file"));
+        assert!(texts.iter().any(|t| t == "● Explored 2 files [+1]"));
+
+        let mut long_parser = vt100::Parser::new(nz(10), nz(80), 800);
+        long_parser.process(b"~~~~text\r\n");
+        for i in 0..380 {
+            long_parser.process(format!("tilde block line {i}\r\n").as_bytes());
+        }
+        long_parser.process("Thought for 9s\r\n● Ran 3 commands\r\n~~~\r\nThought for 4s\r\n~~~~\r\n● Ran 1 command\r\n● Explored 2 files\r\n❯ ".as_bytes());
+
+        let long_view = build_compact_vt_view(
+            long_parser.screen_mut(),
+            0,
+            10,
+            80,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        let long_texts: Vec<String> = (0..long_view.rows.len())
+            .map(|i| row_text(&long_view, i))
+            .collect();
+        assert!(long_texts.iter().any(|t| t == "Thought for 9s"));
+        assert!(long_texts.iter().any(|t| t == "● Ran 3 commands"));
+        assert!(long_texts.iter().any(|t| t == "Thought for 4s"));
+        assert!(long_texts.iter().any(|t| t == "● Explored 2 files [+1]"));
+    }
+
+    #[test]
+    fn protects_unchanged_unified_diff_context_in_all_modes_and_resumes_after_hunk() {
+        for (eink_mode, eink_color) in [(false, false), (true, false), (true, true)] {
+            let mut parser = vt100::Parser::new(nz(12), nz(80), 0);
+            parser.process(
+                concat!(
+                    "@@ -1,3 +1,3 @@\r\n",
+                    " Thought for 5s\r\n",
+                    " ● Ran 1 command\r\n",
+                    "-old line\r\n",
+                    "+new line\r\n",
+                    "\r\n",
+                    "  Thought for 1s\r\n",
+                    "  ● Explored 2 files\r\n",
+                    "❯ ",
+                )
+                .as_bytes(),
+            );
+            let view = build_compact_vt_view(
+                parser.screen_mut(),
+                0,
+                12,
+                80,
+                0,
+                eink_mode,
+                eink_color,
+                &[],
+                false,
+                0,
+                0,
+            )
+            .unwrap();
+            let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
+            assert_eq!(texts[0], "@@ -1,3 +1,3 @@");
+            assert_eq!(texts[1], " Thought for 5s");
+            assert_eq!(texts[2], " ● Ran 1 command");
+            assert_eq!(texts[3], "-old line");
+            assert_eq!(texts[4], "+new line");
+            assert_eq!(texts[5], "");
+            assert_eq!(texts[6], "  ● Explored 2 files [+1]");
+            assert_eq!(texts[7], "❯");
+            assert!(view.rows[1].diff_highlight.is_none());
+            assert!(view.rows[2].diff_highlight.is_none());
+            if eink_mode && eink_color {
+                assert!(view.rows[0].diff_highlight.is_some());
+                assert!(view.rows[3].diff_highlight.is_some());
+                assert!(view.rows[4].diff_highlight.is_some());
+            } else {
+                assert!(view.rows[0].diff_highlight.is_none());
+                assert!(view.rows[3].diff_highlight.is_none());
+                assert!(view.rows[4].diff_highlight.is_none());
+            }
         }
     }
 }
