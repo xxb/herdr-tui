@@ -343,14 +343,14 @@ pub(crate) fn is_agent_user_prompt(text: &str) -> bool {
         })
 }
 
-fn is_counted_process_verb(rest: &str) -> bool {
+pub(crate) fn is_counted_process_verb(rest: &str) -> bool {
     ["Checked ", "Read "].iter().any(|v| {
         rest.strip_prefix(v)
             .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit()))
     })
 }
 
-fn starts_with_thought_duration(s: &str) -> bool {
+pub(crate) fn starts_with_thought_duration(s: &str) -> bool {
     s.strip_prefix("Thought for ").is_some_and(|tail| {
         tail.starts_with(|c: char| c.is_ascii_digit())
             || tail

@@ -11,14 +11,13 @@ use crate::timestamps::{
     ScreenLogicalLine, VtTimestampOverlay,
 };
 use crate::ui::{
-    detect_diff_rows_on_grid, detect_process_rows_with_class, has_cardinal_neighbor,
+    detect_diff_rows_on_grid, detect_process_rows_with_class_and_wrap, has_cardinal_neighbor,
     is_arc_or_box_drawing_char, is_braille_char, vt_row_trimmed_starts_with_fence,
     EinkDiffRowHighlight, ProcessRowClass, TerminalSelection, VtCellLike, VtGridLike,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const COMPACT_LOOKBACK_ROWS: usize = 240;
-const FENCE_LOOKBACK_ROWS: usize = 256;
 
 const FLAG_BOLD: u16 = 1 << 0;
 const FLAG_ITALIC: u16 = 1 << 1;
@@ -223,6 +222,70 @@ pub struct CompactRowLayout {
     pub badge_start_col: Option<u16>,
 }
 
+pub(crate) enum CompactRowItem<'a> {
+    Cell {
+        col: u16,
+        width: u16,
+        cell: &'a CapturedCell,
+    },
+    Ellipsis {
+        col: u16,
+    },
+    BadgeChar {
+        col: u16,
+        width: u16,
+        ch: char,
+    },
+}
+
+impl CompactVisualRow {
+    pub(crate) fn for_each_visual_item<F>(&self, cols: u16, mut f: F)
+    where
+        F: FnMut(CompactRowItem<'_>),
+    {
+        let render_cols = cols.min(self.cells.len() as u16);
+        if render_cols == 0 {
+            return;
+        }
+        let layout = resolve_compact_row_layout(self, render_cols);
+        let mut c = 0u16;
+        while c < layout.prefix_end_col && c < render_cols {
+            let cell = &self.cells[usize::from(c)];
+            if cell.is_wide_continuation() {
+                c += 1;
+                continue;
+            }
+            let step = if cell.is_wide() { 2u16 } else { 1u16 };
+            f(CompactRowItem::Cell {
+                col: c,
+                width: step,
+                cell,
+            });
+            c = c.saturating_add(step);
+        }
+        if let Some(ec) = layout.ellipsis_col {
+            if ec < render_cols {
+                f(CompactRowItem::Ellipsis { col: ec });
+            }
+        }
+        if let (Some(bcol), Some(ref badge)) = (layout.badge_start_col, &self.fold_badge) {
+            let mut cur_col = bcol;
+            for ch in badge.chars() {
+                let w = ch.width().unwrap_or(1).max(1) as u16;
+                if cur_col.saturating_add(w) > render_cols {
+                    break;
+                }
+                f(CompactRowItem::BadgeChar {
+                    col: cur_col,
+                    width: w,
+                    ch,
+                });
+                cur_col = cur_col.saturating_add(w);
+            }
+        }
+    }
+}
+
 /// Resolves exact display columns for a [`CompactVisualRow`], ensuring width-2 CJK cells are
 /// never split and any `…` ellipsis + ` [+N]` badge fit cleanly within `cols`.
 pub fn resolve_compact_row_layout(row: &CompactVisualRow, cols: u16) -> CompactRowLayout {
@@ -405,7 +468,7 @@ fn scan_initial_fence_range(
     total_sb: usize,
     scr_rows: u16,
     cols: u16,
-) -> bool {
+) -> (bool, bool) {
     let mut in_code_fence = false;
     let mut prev_wrapped = false;
     let mut cur_abs = start_abs;
@@ -430,7 +493,7 @@ fn scan_initial_fence_range(
         }
         cur_abs += take;
     }
-    in_code_fence
+    (in_code_fence, prev_wrapped)
 }
 
 fn harvest_grid_range(
@@ -470,55 +533,41 @@ fn harvest_grid_range(
 }
 
 fn extract_row_text_raw(row: &CompactVisualRow, cols: u16) -> (String, u16) {
-    let layout = resolve_compact_row_layout(row, cols);
     let mut raw = String::new();
     let mut first_non_space: Option<u16> = None;
     let mut prev_col = 0u16;
-    let mut c = 0u16;
-    while c < layout.prefix_end_col && c < cols {
-        let Some(cell) = row.cells.get(usize::from(c)) else {
-            break;
-        };
-        if cell.is_wide_continuation() {
-            c += 1;
-            continue;
+    row.for_each_visual_item(cols, |item| match item {
+        CompactRowItem::Cell { col, width, cell } => {
+            let sym = cell.sym();
+            if !sym.is_empty() && sym != " " {
+                if first_non_space.is_none() {
+                    first_non_space = Some(col);
+                }
+                if col > prev_col {
+                    raw.extend(std::iter::repeat_n(' ', usize::from(col - prev_col)));
+                }
+                prev_col = col.saturating_add(width);
+                raw.push_str(sym);
+            }
         }
-        let step = if cell.is_wide() { 2u16 } else { 1u16 };
-        let sym = cell.sym();
-        if !sym.is_empty() && sym != " " {
+        CompactRowItem::Ellipsis { col } => {
             if first_non_space.is_none() {
-                first_non_space = Some(c);
+                first_non_space = Some(col);
             }
-            if c > prev_col {
-                raw.extend(std::iter::repeat_n(' ', usize::from(c - prev_col)));
+            if col > prev_col {
+                raw.extend(std::iter::repeat_n(' ', usize::from(col - prev_col)));
             }
-            prev_col = c.saturating_add(step);
-            raw.push_str(sym);
-        }
-        c = c.saturating_add(step);
-    }
-    if let Some(ec) = layout.ellipsis_col {
-        if ec < cols {
-            if first_non_space.is_none() {
-                first_non_space = Some(ec);
-            }
-            if ec > prev_col {
-                raw.extend(std::iter::repeat_n(' ', usize::from(ec - prev_col)));
-            }
-            prev_col = ec + 1;
+            prev_col = col + 1;
             raw.push('…');
         }
-    }
-    if let (Some(bc), Some(ref badge)) = (layout.badge_start_col, &row.fold_badge) {
-        if bc < cols {
-            if bc > prev_col {
-                raw.extend(std::iter::repeat_n(' ', usize::from(bc - prev_col)));
+        CompactRowItem::BadgeChar { col, width, ch } => {
+            if col > prev_col {
+                raw.extend(std::iter::repeat_n(' ', usize::from(col - prev_col)));
             }
-            for ch in badge.chars().take(usize::from(cols - bc)) {
-                raw.push(ch);
-            }
+            prev_col = col.saturating_add(width);
+            raw.push(ch);
         }
-    }
+    });
     let trimmed = raw.trim_end().to_string();
     (trimmed, first_non_space.unwrap_or(0))
 }
@@ -568,7 +617,8 @@ pub fn build_compact_vt_view(
     view_rows: u16,
     cols: u16,
     scrollback_offset: usize,
-    compute_diff: bool,
+    eink_mode: bool,
+    eink_color: bool,
     timestamp_entries: &[ReplyTimestampEntry],
     allow_tail_fallback: bool,
     now_secs: u64,
@@ -603,27 +653,29 @@ pub fn build_compact_vt_view(
     let bottom_abs = view_top_abs
         .saturating_add(usize::from(eff_rows) - 1)
         .min(total_timeline - 1);
-    let lookback_start = view_top_abs.saturating_sub(COMPACT_LOOKBACK_ROWS);
+    let lookback_rows = usize::from(eff_rows)
+        .saturating_mul(4)
+        .clamp(64, COMPACT_LOOKBACK_ROWS);
+    let lookback_start = view_top_abs.saturating_sub(lookback_rows);
     let harvest_end = if scrollback_offset > 0 && lookback_start == 0 {
         bottom_abs
-            .saturating_add(COMPACT_LOOKBACK_ROWS)
+            .saturating_add(lookback_rows)
             .min(total_timeline - 1)
     } else {
         bottom_abs
     };
 
-    let fence_scan_start = lookback_start.saturating_sub(FENCE_LOOKBACK_ROWS);
-    let initial_in_code_fence = if fence_scan_start < lookback_start {
+    let (initial_in_code_fence, initial_prev_wrapped) = if lookback_start > 0 {
         scan_initial_fence_range(
             guard.screen,
-            fence_scan_start,
+            0,
             lookback_start,
             total_sb,
             scr_rows,
             eff_cols,
         )
     } else {
-        false
+        (false, false)
     };
 
     let mut grid = harvest_grid_range(
@@ -642,34 +694,33 @@ pub fn build_compact_vt_view(
         return None;
     }
 
-    for r in 0..grid_rows {
-        for c in 0..eff_cols {
-            if should_freeze_spinner_at(&grid, r, c, grid_rows, eff_cols) {
-                if let Some(cell) = grid.rows[usize::from(r)].cells.get_mut(usize::from(c)) {
-                    cell.flags |= FLAG_EINK_FREEZE_SPINNER;
+    if eink_mode {
+        for r in 0..grid_rows {
+            for c in 0..eff_cols {
+                if should_freeze_spinner_at(&grid, r, c, grid_rows, eff_cols) {
+                    if let Some(cell) = grid.rows[usize::from(r)].cells.get_mut(usize::from(c)) {
+                        cell.flags |= FLAG_EINK_FREEZE_SPINNER;
+                    }
                 }
             }
         }
     }
 
-    let mut proc_class =
-        detect_process_rows_with_class(&grid, grid_rows, eff_cols, initial_in_code_fence);
-    let diff_rows = if compute_diff {
-        Some(detect_diff_rows_on_grid(&grid, grid_rows, eff_cols))
-    } else {
-        None
-    };
+    let mut proc_class = detect_process_rows_with_class_and_wrap(
+        &grid,
+        grid_rows,
+        eff_cols,
+        initial_in_code_fence,
+        initial_prev_wrapped,
+    );
+    let diff_rows = detect_diff_rows_on_grid(&grid, grid_rows, eff_cols);
 
     let protect_cursor = scrollback_offset == 0 && !hide_cursor;
     for (i, cls) in proc_class.iter_mut().enumerate().take(grid.rows.len()) {
         if protect_cursor && grid.rows[i].live_scr_row == Some(cur_row) {
             *cls = ProcessRowClass::None;
         }
-        if diff_rows
-            .as_ref()
-            .and_then(|v| v.get(i))
-            .is_some_and(Option::is_some)
-        {
+        if diff_rows[i].is_some() {
             *cls = ProcessRowClass::None;
         }
     }
@@ -681,6 +732,7 @@ pub fn build_compact_vt_view(
 
     let mut i = 0usize;
     let total_rows = grid.rows.len();
+    let keep_diff_highlight = eink_mode && eink_color;
     while i < total_rows {
         if proc_class[i] == ProcessRowClass::None {
             let vis_idx = all_vis.len();
@@ -690,18 +742,21 @@ pub fn build_compact_vt_view(
             if scrollback_offset == 0 && grid.rows[i].live_scr_row == Some(cur_row) {
                 cursor_all_vis_idx = Some(vis_idx);
             }
-            let row = &grid.rows[i];
-            let diff_highlight = diff_rows.as_ref().and_then(|v| v.get(i).copied()).flatten();
+            let row_wrapped = grid.rows[i].row_wrapped;
+            let live_scr_row = grid.rows[i].live_scr_row;
+            let is_safe_blank = grid.rows[i].is_safe_blank;
+            let is_blank = grid.rows[i].is_blank;
+            let diff_highlight = keep_diff_highlight.then(|| diff_rows[i]).flatten();
             all_vis.push(CompactVisualRow {
-                cells: row.cells.clone(),
+                cells: std::mem::take(&mut grid.rows[i].cells),
                 is_process: false,
                 diff_highlight,
                 fold_badge: None,
                 was_truncated_wrap: false,
-                row_wrapped: row.row_wrapped,
-                live_scr_row: row.live_scr_row,
-                is_safe_blank: row.is_safe_blank,
-                is_blank: row.is_blank,
+                row_wrapped,
+                live_scr_row,
+                is_safe_blank,
+                is_blank,
             });
             i += 1;
             continue;
@@ -740,7 +795,6 @@ pub fn build_compact_vt_view(
 
         let hidden_lines = logical_lines.saturating_sub(1);
         let fold_badge = (hidden_lines > 0).then(|| format!(" [+{hidden_lines}]"));
-        let chosen_row = &grid.rows[chosen];
         let vis_idx = all_vis.len();
         if bottom_rel_idx >= start && bottom_rel_idx <= end {
             bottom_vis_idx = Some(vis_idx);
@@ -750,14 +804,16 @@ pub fn build_compact_vt_view(
         {
             cursor_all_vis_idx = Some(vis_idx);
         }
+        let was_truncated_wrap = grid.rows[chosen].row_wrapped;
+        let live_scr_row = grid.rows[chosen].live_scr_row;
         all_vis.push(CompactVisualRow {
-            cells: chosen_row.cells.clone(),
+            cells: std::mem::take(&mut grid.rows[chosen].cells),
             is_process: true,
             diff_highlight: None,
             fold_badge,
-            was_truncated_wrap: chosen_row.row_wrapped,
+            was_truncated_wrap,
             row_wrapped: false,
-            live_scr_row: chosen_row.live_scr_row,
+            live_scr_row,
             is_safe_blank: false,
             is_blank: false,
         });
@@ -772,7 +828,11 @@ pub fn build_compact_vt_view(
         (0, all_vis.len().min(eff_rows_usize))
     };
 
-    let visible_rows: Vec<CompactVisualRow> = all_vis[win_start..win_end].to_vec();
+    all_vis.truncate(win_end);
+    if win_start > 0 {
+        all_vis.drain(..win_start);
+    }
+    let visible_rows = all_vis;
     let cursor_vis_row = cursor_all_vis_idx
         .filter(|&idx| idx >= win_start && idx < win_end)
         .map(|idx| (idx - win_start) as u16);
@@ -837,43 +897,26 @@ impl CompactVtView {
             let row = &self.rows[usize::from(vr)];
             let start_c = if vr == sr { sc.min(max_col) } else { 0 };
             let end_c = if vr == er { ec.min(max_col) } else { max_col };
-            let layout = resolve_compact_row_layout(row, self.cols);
 
             let mut row_buf = String::new();
-            let mut c = 0u16;
-            while c < layout.prefix_end_col && c < self.cols {
-                let Some(cell) = row.cells.get(usize::from(c)) else {
-                    break;
-                };
-                if cell.is_wide_continuation() {
-                    c += 1;
-                    continue;
-                }
-                let step = if cell.is_wide() { 2u16 } else { 1u16 };
-                if c.saturating_add(step - 1) >= start_c && c <= end_c {
-                    let sym = cell.sym();
-                    row_buf.push_str(if sym.is_empty() { " " } else { sym });
-                }
-                c = c.saturating_add(step);
-            }
-            if let Some(el_col) = layout.ellipsis_col {
-                if el_col >= start_c && el_col <= end_c && el_col < self.cols {
-                    row_buf.push('…');
-                }
-            }
-            if let (Some(bcol), Some(ref badge)) = (layout.badge_start_col, &row.fold_badge) {
-                let mut cur_col = bcol;
-                for ch in badge.chars() {
-                    let w = ch.width().unwrap_or(1).max(1) as u16;
-                    if cur_col >= self.cols {
-                        break;
+            row.for_each_visual_item(self.cols, |item| match item {
+                CompactRowItem::Cell { col, width, cell } => {
+                    if col.saturating_add(width - 1) >= start_c && col <= end_c {
+                        let sym = cell.sym();
+                        row_buf.push_str(if sym.is_empty() { " " } else { sym });
                     }
-                    if cur_col >= start_c && cur_col <= end_c {
+                }
+                CompactRowItem::Ellipsis { col } => {
+                    if col >= start_c && col <= end_c {
+                        row_buf.push('…');
+                    }
+                }
+                CompactRowItem::BadgeChar { col, ch, .. } => {
+                    if col >= start_c && col <= end_c {
                         row_buf.push(ch);
                     }
-                    cur_col = cur_col.saturating_add(w);
                 }
-            }
+            });
 
             if vr < er && row.row_wrapped {
                 out.push_str(&row_buf);
@@ -921,9 +964,20 @@ mod tests {
             )
             .as_bytes(),
         );
-        let view =
-            build_compact_vt_view(parser.screen_mut(), 0, 12, 84, 0, false, &[], false, 0, 0)
-                .unwrap();
+        let view = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            12,
+            84,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
 
         let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
         assert_eq!(texts[0], "> Fix the build");
@@ -959,9 +1013,20 @@ mod tests {
             )
             .as_bytes(),
         );
-        let view =
-            build_compact_vt_view(parser.screen_mut(), 0, 10, 80, 0, false, &[], false, 0, 0)
-                .unwrap();
+        let view = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            10,
+            80,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
         let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
         assert_eq!(texts[0], "● Read 2 files [+2]");
         assert_eq!(texts[1], "");
@@ -983,9 +1048,20 @@ mod tests {
             )
             .as_bytes(),
         );
-        let view =
-            build_compact_vt_view(parser.screen_mut(), 0, 10, 72, 0, false, &[], false, 0, 0)
-                .unwrap();
+        let view = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            10,
+            72,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
         let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
         assert_eq!(texts[0], "● Ran 1 command [+3]");
         assert!(!view.rows[0].was_truncated_wrap);
@@ -1010,9 +1086,20 @@ mod tests {
             )
             .as_bytes(),
         );
-        let view =
-            build_compact_vt_view(parser.screen_mut(), 0, 12, 72, 0, false, &[], false, 0, 0)
-                .unwrap();
+        let view = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            12,
+            72,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
         let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
         // Safe blank between Thought and Ran is bridged; styled blank (bg!=Default) is NOT bridged.
         assert_eq!(texts[0], "User prompt");
@@ -1030,7 +1117,8 @@ mod tests {
         let mut p1 = vt100::Parser::new(nz(6), nz(16), 0);
         p1.process("● Running 测试中文命令名称很长\r\nReply\r\n".as_bytes());
         let v1 =
-            build_compact_vt_view(p1.screen_mut(), 0, 6, 16, 0, false, &[], false, 0, 0).unwrap();
+            build_compact_vt_view(p1.screen_mut(), 0, 6, 16, 0, false, false, &[], false, 0, 0)
+                .unwrap();
         let t1 = row_text(&v1, 0);
         assert!(t1.ends_with('…'), "expected ellipsis in {t1:?}");
         assert!(!t1.contains("[+"), "single step has no badge: {t1:?}");
@@ -1041,7 +1129,8 @@ mod tests {
         let mut p2 = vt100::Parser::new(nz(6), nz(20), 0);
         p2.process("Thought for 1s\r\n● Running 中文工具名称测试长文本\r\nReply\r\n".as_bytes());
         let v2 =
-            build_compact_vt_view(p2.screen_mut(), 0, 6, 20, 0, false, &[], false, 0, 0).unwrap();
+            build_compact_vt_view(p2.screen_mut(), 0, 6, 20, 0, false, false, &[], false, 0, 0)
+                .unwrap();
         let t2 = row_text(&v2, 0);
         assert!(t2.ends_with("… [+1]"), "expected `… [+1]`, got {t2:?}");
         assert!(t2.width() <= 20, "overflowed cols: {t2:?}");
@@ -1054,9 +1143,20 @@ mod tests {
             parser.process(format!("History line {i}\r\n").as_bytes());
         }
         parser.process(concat!("Thought for 1s\r\n", "● Ran 1 command\r\n", "❯ ",).as_bytes());
-        let v_before =
-            build_compact_vt_view(parser.screen_mut(), 0, 8, 60, 0, false, &[], false, 0, 0)
-                .unwrap();
+        let v_before = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            8,
+            60,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
 
         // Append 3 more tool rows (overwriting / pushing earlier lines into scrollback)
         parser.process(b"\r\x1b[K"); // clear prompt line and emit new steps
@@ -1069,9 +1169,20 @@ mod tests {
             )
             .as_bytes(),
         );
-        let v_after =
-            build_compact_vt_view(parser.screen_mut(), 0, 8, 60, 0, false, &[], false, 0, 0)
-                .unwrap();
+        let v_after = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            8,
+            60,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
 
         let b_texts: Vec<String> = (0..v_before.rows.len())
             .map(|i| row_text(&v_before, i))
@@ -1091,9 +1202,20 @@ mod tests {
     fn fresh_session_without_scrollback_stays_top_aligned_without_jumping_input_down() {
         let mut parser = vt100::Parser::new(nz(10), nz(60), 0);
         parser.process("Prompt\r\nThought for 1s\r\n● Ran 1 command\r\n❯ ".as_bytes());
-        let view =
-            build_compact_vt_view(parser.screen_mut(), 0, 10, 60, 0, false, &[], false, 0, 0)
-                .unwrap();
+        let view = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            10,
+            60,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
         let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
         assert_eq!(texts[0], "Prompt");
         assert_eq!(texts[1], "● Ran 1 command [+1]");
@@ -1110,8 +1232,20 @@ mod tests {
             parser.process(format!("code line {i}\r\n").as_bytes());
         }
         parser.process("Thought for 5s\r\n● Ran 1 command\r\n```\r\n".as_bytes());
-        let view = build_compact_vt_view(parser.screen_mut(), 0, 6, 60, 0, false, &[], false, 0, 0)
-            .unwrap();
+        let view = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            6,
+            60,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
         assert!(view
             .rows
             .iter()
@@ -1131,7 +1265,8 @@ mod tests {
         );
         // Cursor is on row 4 (`● Ran 1 command` without newline)
         let v2 =
-            build_compact_vt_view(p2.screen_mut(), 0, 8, 60, 0, false, &[], false, 0, 0).unwrap();
+            build_compact_vt_view(p2.screen_mut(), 0, 8, 60, 0, false, false, &[], false, 0, 0)
+                .unwrap();
         assert!(v2
             .rows
             .iter()
@@ -1140,9 +1275,20 @@ mod tests {
         // 3. Alternate screen returns None
         let mut p3 = vt100::Parser::new(nz(6), nz(40), 0);
         p3.process("\x1b[?1049hThought for 1s\r\n● Ran 1 command".as_bytes());
-        assert!(
-            build_compact_vt_view(p3.screen_mut(), 0, 6, 40, 0, false, &[], false, 0, 0).is_none()
-        );
+        assert!(build_compact_vt_view(
+            p3.screen_mut(),
+            0,
+            6,
+            40,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0
+        )
+        .is_none());
     }
 
     #[test]
@@ -1162,6 +1308,7 @@ mod tests {
             6,
             60,
             max_sb,
+            false,
             false,
             &[],
             false,
@@ -1188,8 +1335,20 @@ mod tests {
             )
             .as_bytes(),
         );
-        let view = build_compact_vt_view(parser.screen_mut(), 0, 6, 20, 0, false, &[], false, 0, 0)
-            .unwrap();
+        let view = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            6,
+            20,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
 
         let sel_ticker = TerminalSelection {
             anchor: (0, 0),
@@ -1253,6 +1412,7 @@ mod tests {
             50,
             0,
             false,
+            false,
             &entries,
             false,
             1_700_000_120,
@@ -1286,5 +1446,87 @@ mod tests {
             dragged: true,
         };
         assert_eq!(view.extract_selected_text(&sel), "First reply line\n");
+    }
+
+    #[test]
+    fn preserves_fenced_code_state_beyond_600_lines_and_tracks_closing_fence() {
+        let mut parser = vt100::Parser::new(nz(8), nz(60), 900);
+        parser.process(b"```text\r\n");
+        for i in 0..620 {
+            parser.process(format!("retained fence line {i}\r\n").as_bytes());
+        }
+        parser.process(
+            concat!(
+                "Thought for 5s\r\n",
+                "● Ran 1 command\r\n",
+                "```\r\n",
+                "Thought for 1s\r\n",
+                "● Explored 2 files\r\n",
+            )
+            .as_bytes(),
+        );
+        let view = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            8,
+            60,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
+        // The two lines before ``` stayed inside the 620-line fence (unfolded);
+        // the two lines after ``` are outside the fence and collapse cleanly into 1 row.
+        assert!(texts.iter().any(|t| t == "Thought for 5s"));
+        assert!(texts.iter().any(|t| t == "● Ran 1 command"));
+        assert!(texts.iter().any(|t| t == "● Explored 2 files [+1]"));
+    }
+
+    #[test]
+    fn protects_diff_rows_in_normal_and_monochrome_eink_and_gates_spinner_freeze() {
+        for (eink_mode, eink_color) in [(false, false), (true, false), (true, true)] {
+            let mut parser = vt100::Parser::new(nz(8), nz(60), 0);
+            parser.process(
+                concat!(
+                    "\x1b[32m▎\x1b[0m ● Ran 1 command\r\n",
+                    "\x1b[32m▎\x1b[0m ● Explored 2 files\r\n",
+                    "⠋ Searching...\r\n",
+                    "❯ ",
+                )
+                .as_bytes(),
+            );
+            let view = build_compact_vt_view(
+                parser.screen_mut(),
+                0,
+                8,
+                60,
+                0,
+                eink_mode,
+                eink_color,
+                &[],
+                false,
+                0,
+                0,
+            )
+            .unwrap();
+            let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
+            assert_eq!(texts[0], "▎ ● Ran 1 command");
+            assert_eq!(texts[1], "▎ ● Explored 2 files");
+            assert!(!view.rows[0].is_process);
+            assert!(!view.rows[1].is_process);
+            if eink_mode && eink_color {
+                assert!(view.rows[0].diff_highlight.is_some());
+                assert!(view.rows[1].diff_highlight.is_some());
+            } else {
+                assert!(view.rows[0].diff_highlight.is_none());
+                assert!(view.rows[1].diff_highlight.is_none());
+            }
+            assert_eq!(view.rows[2].cells[0].eink_freeze_spinner(), eink_mode);
+        }
     }
 }

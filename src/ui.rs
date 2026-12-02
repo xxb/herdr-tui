@@ -4496,21 +4496,7 @@ fn starts_with_tool_call_syntax(rest: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-fn is_counted_process_verb(rest: &str) -> bool {
-    ["Checked ", "Read "].iter().any(|v| {
-        rest.strip_prefix(v)
-            .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit()))
-    })
-}
-
-fn starts_with_thought_duration(s: &str) -> bool {
-    s.strip_prefix("Thought for ").is_some_and(|tail| {
-        tail.starts_with(|c: char| c.is_ascii_digit())
-            || tail
-                .strip_prefix('<')
-                .is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()))
-    })
-}
+use crate::reader::{is_counted_process_verb, starts_with_thought_duration};
 
 fn has_muted_parenthetical_tail(scan: &ScannedEinkRow, rest: &str, rest_byte: usize) -> bool {
     let Some(rel_paren) = rest.find(" (") else {
@@ -4726,8 +4712,18 @@ pub(crate) fn detect_process_rows_with_class<G: VtGridLike>(
     cols: u16,
     initial_in_code_fence: bool,
 ) -> Vec<ProcessRowClass> {
+    detect_process_rows_with_class_and_wrap(grid, rows, cols, initial_in_code_fence, false)
+}
+
+pub(crate) fn detect_process_rows_with_class_and_wrap<G: VtGridLike>(
+    grid: &G,
+    rows: u16,
+    cols: u16,
+    initial_in_code_fence: bool,
+    initial_prev_wrapped: bool,
+) -> Vec<ProcessRowClass> {
     let mut out = vec![ProcessRowClass::None; usize::from(rows)];
-    let mut prev_wrapped = false;
+    let mut prev_wrapped = initial_prev_wrapped;
     let mut prev_is_process = false;
     let mut in_code_fence = initial_in_code_fence;
     let mut scratch = ScannedEinkRow::with_capacity(cols);
@@ -5824,6 +5820,8 @@ pub fn build_compact_eink_screen_snapshot(
     scrollback_offset: usize,
     eink_color: bool,
 ) -> EinkScreenSnapshot {
+    use crate::compact::CompactRowItem;
+
     let rows = view.view_rows;
     let cols = view.cols;
     let mut cells = Vec::with_capacity(usize::from(rows) * usize::from(cols));
@@ -5836,112 +5834,84 @@ pub fn build_compact_eink_screen_snapshot(
 
     for vr in 0..rows {
         let row_cells_start = cells.len();
+        cells.extend(std::iter::repeat_n(blank_cell, usize::from(cols)));
         let Some(row) = view.rows.get(usize::from(vr)) else {
-            cells.extend(std::iter::repeat_n(blank_cell, usize::from(cols)));
             continue;
         };
-        let layout = crate::compact::resolve_compact_row_layout(row, cols);
-        let mut c = 0u16;
-        while c < layout.prefix_end_col && c < cols {
-            let Some(cell) = row.cells.get(usize::from(c)) else {
-                cells.push(blank_cell);
-                c += 1;
-                continue;
-            };
-            if cell.is_wide_continuation() {
-                cells.push(blank_cell);
-                c += 1;
-                continue;
-            }
-            let (fg, bg, mods) = if eink_color {
-                resolve_eink_vt_colors_and_mods_with_diff(
-                    cell,
-                    false,
-                    c,
-                    row.diff_highlight,
-                    row.is_process,
-                )
-            } else {
-                resolve_eink_vt_colors_and_mods(cell, false, row.is_process)
-            };
-            let raw_sym = if cell.has_contents() {
-                cell.contents()
-            } else {
-                ""
-            };
-            if cell.is_wide() {
-                if c + 1 >= layout.prefix_end_col || c + 1 >= cols {
-                    cells.push(EinkSnapCell {
-                        sym: EinkSnapSym::from_str(" "),
-                        fg,
-                        bg,
-                        mods,
-                    });
-                    c += 1;
+        row.for_each_visual_item(cols, |item| match item {
+            CompactRowItem::Cell { col, width, cell } => {
+                let (fg, bg, mods) = if eink_color {
+                    resolve_eink_vt_colors_and_mods_with_diff(
+                        cell,
+                        false,
+                        col,
+                        row.diff_highlight,
+                        row.is_process,
+                    )
                 } else {
-                    let sym = if raw_sym.width() == 2 { raw_sym } else { " " };
-                    cells.push(EinkSnapCell {
-                        sym: EinkSnapSym::from_str(sym),
-                        fg,
-                        bg,
-                        mods,
-                    });
-                    cells.push(EinkSnapCell {
-                        sym: EinkSnapSym::from_str(""),
-                        fg,
-                        bg,
-                        mods,
-                    });
-                    c += 2;
-                }
-            } else {
-                let sym =
-                    normalize_compact_narrow_symbol(raw_sym, cell.eink_freeze_spinner(), true);
-                cells.push(EinkSnapCell {
-                    sym: EinkSnapSym::from_str(sym),
-                    fg,
-                    bg,
-                    mods,
-                });
-                c += 1;
-            }
-        }
-        while c < cols {
-            cells.push(blank_cell);
-            c += 1;
-        }
-        if let Some(ec) = layout.ellipsis_col {
-            if ec < cols {
-                let idx = row_cells_start + usize::from(ec);
-                if idx < cells.len() {
-                    cells[idx] = EinkSnapCell {
-                        sym: EinkSnapSym::from_str("…"),
-                        fg: EINK_INK_PROCESS,
-                        bg: EINK_PAPER,
-                        mods: Modifier::ITALIC,
-                    };
-                }
-            }
-        }
-        if let (Some(bcol), Some(ref badge)) = (layout.badge_start_col, &row.fold_badge) {
-            for (off, ch) in badge.chars().enumerate() {
-                let col = bcol.saturating_add(off as u16);
-                if col >= cols {
-                    break;
-                }
+                    resolve_eink_vt_colors_and_mods(cell, false, row.is_process)
+                };
+                let raw_sym = if cell.has_contents() {
+                    cell.contents()
+                } else {
+                    ""
+                };
                 let idx = row_cells_start + usize::from(col);
-                if idx < cells.len() {
-                    let mut sym_buf = [0u8; 4];
-                    let sym = ch.encode_utf8(&mut sym_buf);
+                if width == 2 {
+                    if col + 1 >= cols {
+                        cells[idx] = EinkSnapCell {
+                            sym: EinkSnapSym::from_str(" "),
+                            fg,
+                            bg,
+                            mods,
+                        };
+                    } else {
+                        let sym = if raw_sym.width() == 2 { raw_sym } else { " " };
+                        cells[idx] = EinkSnapCell {
+                            sym: EinkSnapSym::from_str(sym),
+                            fg,
+                            bg,
+                            mods,
+                        };
+                        cells[idx + 1] = EinkSnapCell {
+                            sym: EinkSnapSym::from_str(""),
+                            fg,
+                            bg,
+                            mods,
+                        };
+                    }
+                } else {
+                    let sym =
+                        normalize_compact_narrow_symbol(raw_sym, cell.eink_freeze_spinner(), true);
                     cells[idx] = EinkSnapCell {
                         sym: EinkSnapSym::from_str(sym),
-                        fg: EINK_INK_MUTED,
-                        bg: EINK_PAPER,
-                        mods: Modifier::empty(),
+                        fg,
+                        bg,
+                        mods,
                     };
                 }
             }
-        }
+            CompactRowItem::Ellipsis { col } => {
+                let idx = row_cells_start + usize::from(col);
+                cells[idx] = EinkSnapCell {
+                    sym: EinkSnapSym::from_str("…"),
+                    fg: EINK_INK_PROCESS,
+                    bg: EINK_PAPER,
+                    mods: Modifier::ITALIC,
+                };
+            }
+            CompactRowItem::BadgeChar { col, ch, .. } => {
+                let idx = row_cells_start + usize::from(col);
+                let mut sym_buf = [0u8; 4];
+                let sym = ch.encode_utf8(&mut sym_buf);
+                cells[idx] = EinkSnapCell {
+                    sym: EinkSnapSym::from_str(sym),
+                    fg: EINK_INK_MUTED,
+                    bg: EINK_PAPER,
+                    mods: Modifier::empty(),
+                };
+            }
+        });
         if let Some(ov) = view
             .timestamp_overlays
             .as_ref()
@@ -5991,6 +5961,8 @@ fn render_compact_vt_screen(
     area: Rect,
     buf: &mut Buffer,
 ) {
+    use crate::compact::CompactRowItem;
+
     if eink_mode {
         for y in area.y..area.y.saturating_add(area.height) {
             for x in area.x..area.x.saturating_add(area.width) {
@@ -6023,85 +5995,73 @@ fn render_compact_vt_screen(
 
     for vr in 0..rows {
         let row = &view.rows[usize::from(vr)];
-        let layout = crate::compact::resolve_compact_row_layout(row, cols);
         let row_in_sel = sel_bounds.is_some_and(|((sr, _), (er, _))| vr >= sr && vr <= er);
-        let mut c = 0u16;
-        while c < layout.prefix_end_col && c < cols {
-            let Some(cell) = row.cells.get(usize::from(c)) else {
-                c += 1;
-                continue;
-            };
-            if cell.is_wide_continuation() {
-                c += 1;
-                continue;
-            }
-            let x = area.x + c;
-            let y = area.y + vr;
-            let is_wide = cell.is_wide();
-            let selected = row_in_sel
-                && active_sel
-                    .is_some_and(|sel| sel.contains(vr, c) || (is_wide && sel.contains(vr, c + 1)));
-
-            let style = if eink_mode {
-                let (fg_col, bg_col, mods) = if eink_color {
-                    resolve_eink_vt_colors_and_mods_with_diff(
-                        cell,
-                        selected,
-                        c,
-                        row.diff_highlight,
-                        row.is_process,
-                    )
+        let y = area.y + vr;
+        row.for_each_visual_item(cols, |item| match item {
+            CompactRowItem::Cell { col, width, cell } => {
+                let x = area.x + col;
+                let is_wide = width == 2;
+                let selected = row_in_sel
+                    && active_sel.is_some_and(|sel| {
+                        sel.contains(vr, col) || (is_wide && sel.contains(vr, col + 1))
+                    });
+                let style = if eink_mode {
+                    let (fg_col, bg_col, mods) = if eink_color {
+                        resolve_eink_vt_colors_and_mods_with_diff(
+                            cell,
+                            selected,
+                            col,
+                            row.diff_highlight,
+                            row.is_process,
+                        )
+                    } else {
+                        resolve_eink_vt_colors_and_mods(cell, selected, row.is_process)
+                    };
+                    Style::default().fg(fg_col).bg(bg_col).add_modifier(mods)
+                } else if selected {
+                    selected_style(false)
                 } else {
-                    resolve_eink_vt_colors_and_mods(cell, selected, row.is_process)
+                    normal_vt_cell_style(cell, row.is_process)
                 };
-                Style::default().fg(fg_col).bg(bg_col).add_modifier(mods)
-            } else if selected {
-                selected_style(false)
-            } else {
-                normal_vt_cell_style(cell, row.is_process)
-            };
-
-            let raw_sym = if cell.has_contents() {
-                cell.contents()
-            } else {
-                ""
-            };
-            if is_wide {
-                if c + 1 >= layout.prefix_end_col || c + 1 >= cols {
-                    if let Some(dst) = buf.cell_mut((x, y)) {
-                        dst.reset();
-                        dst.set_symbol(" ");
-                        dst.set_style(style);
-                    }
-                    c += 1;
+                let raw_sym = if cell.has_contents() {
+                    cell.contents()
                 } else {
+                    ""
+                };
+                if is_wide {
+                    if col + 1 >= cols {
+                        if let Some(dst) = buf.cell_mut((x, y)) {
+                            dst.reset();
+                            dst.set_symbol(" ");
+                            dst.set_style(style);
+                        }
+                    } else {
+                        if let Some(dst) = buf.cell_mut((x, y)) {
+                            dst.reset();
+                            let sym = if raw_sym.width() == 2 { raw_sym } else { " " };
+                            dst.set_symbol(sym);
+                            dst.set_style(style);
+                        }
+                        if let Some(dst_next) = buf.cell_mut((x + 1, y)) {
+                            dst_next.reset();
+                            dst_next.set_style(style);
+                        }
+                    }
+                } else {
+                    let sym = normalize_compact_narrow_symbol(
+                        raw_sym,
+                        cell.eink_freeze_spinner(),
+                        eink_mode,
+                    );
                     if let Some(dst) = buf.cell_mut((x, y)) {
                         dst.reset();
-                        let sym = if raw_sym.width() == 2 { raw_sym } else { " " };
                         dst.set_symbol(sym);
                         dst.set_style(style);
                     }
-                    if let Some(dst_next) = buf.cell_mut((x + 1, y)) {
-                        dst_next.reset();
-                        dst_next.set_style(style);
-                    }
-                    c += 2;
                 }
-            } else {
-                let sym =
-                    normalize_compact_narrow_symbol(raw_sym, cell.eink_freeze_spinner(), eink_mode);
-                if let Some(dst) = buf.cell_mut((x, y)) {
-                    dst.reset();
-                    dst.set_symbol(sym);
-                    dst.set_style(style);
-                }
-                c += 1;
             }
-        }
-
-        if let Some(ec) = layout.ellipsis_col {
-            if ec < cols {
-                let sel_el = row_in_sel && active_sel.is_some_and(|sel| sel.contains(vr, ec));
+            CompactRowItem::Ellipsis { col } => {
+                let sel_el = row_in_sel && active_sel.is_some_and(|sel| sel.contains(vr, col));
                 let st = if sel_el {
                     selected_style(eink_mode)
                 } else if eink_mode {
@@ -6115,20 +6075,13 @@ fn render_compact_vt_screen(
                         .bg(Color::Reset)
                         .add_modifier(Modifier::DIM | Modifier::ITALIC)
                 };
-                if let Some(dst) = buf.cell_mut((area.x + ec, area.y + vr)) {
+                if let Some(dst) = buf.cell_mut((area.x + col, y)) {
                     dst.reset();
                     dst.set_symbol("…");
                     dst.set_style(st);
                 }
             }
-        }
-
-        if let (Some(bcol), Some(ref badge)) = (layout.badge_start_col, &row.fold_badge) {
-            for (off, ch) in badge.chars().enumerate() {
-                let col = bcol.saturating_add(off as u16);
-                if col >= cols {
-                    break;
-                }
+            CompactRowItem::BadgeChar { col, ch, .. } => {
                 let sel_badge = row_in_sel && active_sel.is_some_and(|sel| sel.contains(vr, col));
                 let st = if sel_badge {
                     selected_style(eink_mode)
@@ -6140,14 +6093,14 @@ fn render_compact_vt_screen(
                         .bg(Color::Reset)
                         .add_modifier(Modifier::DIM)
                 };
-                if let Some(dst) = buf.cell_mut((area.x + col, area.y + vr)) {
+                if let Some(dst) = buf.cell_mut((area.x + col, y)) {
                     dst.reset();
                     let mut sym_buf = [0u8; 4];
                     dst.set_symbol(ch.encode_utf8(&mut sym_buf));
                     dst.set_style(st);
                 }
             }
-        }
+        });
 
         if !row_in_sel {
             if let Some(ov) = view
@@ -6170,7 +6123,7 @@ fn render_compact_vt_screen(
                 let max_chars = usize::from(cols.saturating_sub(ov.col));
                 if max_chars > 0 {
                     let clip: String = ov.text.chars().take(max_chars).collect();
-                    buf.set_string(area.x + ov.col, area.y + vr, &clip, ts_style);
+                    buf.set_string(area.x + ov.col, y, &clip, ts_style);
                 }
             }
         }
@@ -13362,12 +13315,27 @@ mod tests {
             )
             .as_bytes(),
         );
-        let cv = crate::compact::build_compact_vt_view(
+        let cv_norm = crate::compact::build_compact_vt_view(
             parser.screen_mut(),
             0,
             8,
             50,
             0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        let cv_eink = crate::compact::build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            8,
+            50,
+            0,
+            true,
             false,
             &[],
             false,
@@ -13406,7 +13374,7 @@ mod tests {
                     None,
                     &[],
                     true,
-                    Some(&cv),
+                    Some(&cv_norm),
                 );
             })
             .unwrap();
@@ -13458,7 +13426,7 @@ mod tests {
                     None,
                     &[],
                     true,
-                    Some(&cv),
+                    Some(&cv_eink),
                 ));
             })
             .unwrap();
@@ -13469,7 +13437,7 @@ mod tests {
         assert_eq!(buf_eink[(badge_x, 1)].fg, EINK_INK_MUTED);
         assert_eq!(
             geom_eink.unwrap().eink_snapshot,
-            Some(build_compact_eink_screen_snapshot(&cv, 0, false))
+            Some(build_compact_eink_screen_snapshot(&cv_eink, 0, false))
         );
     }
 

@@ -3612,6 +3612,9 @@ fn execute_action_full_with_timestamps(
         }
         Action::ToggleCompact => {
             *compact_mode = !*compact_mode;
+            if *eink_mode {
+                *force_clear = true;
+            }
         }
         Action::RedrawScreen => {
             *force_clear = true;
@@ -4737,6 +4740,7 @@ fn promote_due_pty_dirty_with_color(
         false,
         0,
         0,
+        None,
     );
 }
 
@@ -4764,6 +4768,7 @@ fn promote_due_pty_dirty_with_timestamps(
     allow_tail_fallback: bool,
     now_secs: u64,
     utc_offset_secs: i64,
+    reusable_compact_view: Option<&mut Option<CompactVtView>>,
 ) {
     if *dirty || matches!(modal, Modal::Reader { .. }) {
         return;
@@ -4776,30 +4781,32 @@ fn promote_due_pty_dirty_with_timestamps(
     if now < deadline {
         return;
     }
+    let mut built_compact_view = None;
     if !force_clear && eink_mode && matches!(modal, Modal::None) && selection.is_none() {
         if let Some(att) = active_addr.and_then(|a| attached_map.get_mut(a)) {
             let row_start =
                 att.apply_scrollback_and_viewport_row_start(term_rect.height, scrollback_offset);
-            let compact_snap = if compact_mode
-                && is_active_agent
-                && !att.parser.screen().alternate_screen()
-            {
-                build_compact_vt_view(
-                    att.parser.screen_mut(),
-                    row_start,
-                    term_rect.height,
-                    term_rect.width,
-                    *scrollback_offset,
-                    eink_color,
-                    active_ts_entries,
-                    allow_tail_fallback && *scrollback_offset == 0,
-                    now_secs,
-                    utc_offset_secs,
-                )
-                .map(|cv| build_compact_eink_screen_snapshot(&cv, *scrollback_offset, eink_color))
-            } else {
-                None
-            };
+            let compact_snap =
+                if compact_mode && is_active_agent && !att.parser.screen().alternate_screen() {
+                    built_compact_view = build_compact_vt_view(
+                        att.parser.screen_mut(),
+                        row_start,
+                        term_rect.height,
+                        term_rect.width,
+                        *scrollback_offset,
+                        eink_mode,
+                        eink_color,
+                        active_ts_entries,
+                        allow_tail_fallback && *scrollback_offset == 0,
+                        now_secs,
+                        utc_offset_secs,
+                    );
+                    built_compact_view.as_ref().map(|cv| {
+                        build_compact_eink_screen_snapshot(cv, *scrollback_offset, eink_color)
+                    })
+                } else {
+                    None
+                };
             let snap = if let Some(cs) = compact_snap {
                 cs
             } else {
@@ -4846,6 +4853,9 @@ fn promote_due_pty_dirty_with_timestamps(
             }
         }
     }
+    if let Some(slot) = reusable_compact_view {
+        *slot = built_compact_view;
+    }
     *dirty = true;
     pty_pacer.on_promoted_or_drawn();
 }
@@ -4874,7 +4884,8 @@ fn capture_selection_compact_view(
         term_rect.height,
         term_rect.width,
         scrollback_offset,
-        eink_mode && eink_color,
+        eink_mode,
+        eink_color,
         ts_entries,
         allow_tail_fallback && scrollback_offset == 0,
         now_secs,
@@ -5255,6 +5266,7 @@ fn run_app_loop(
             pre_allow_tail_fallback,
             now_secs_pre,
             utc_offset_pre,
+            None,
         );
 
         // When completely idle, block on the unified `AppEvent` channel with zero polling.
@@ -5769,7 +5781,8 @@ fn run_app_loop(
                                             if action_force_clear {
                                                 force_clear = true;
                                                 pending_redraw_unlock |=
-                                                    (eink_mode, eink_color) == prev_eink;
+                                                    (eink_mode, eink_color, compact_mode)
+                                                        == (prev_eink.0, prev_eink.1, prev_compact);
                                             }
                                             dirty = true;
                                         }
@@ -5956,7 +5969,8 @@ fn run_app_loop(
                                             if action_force_clear {
                                                 force_clear = true;
                                                 pending_redraw_unlock |=
-                                                    (eink_mode, eink_color) == prev_eink;
+                                                    (eink_mode, eink_color, compact_mode)
+                                                        == (prev_eink.0, prev_eink.1, prev_compact);
                                             }
                                         }
                                     }
@@ -6247,7 +6261,12 @@ fn run_app_loop(
                                                 if action_force_clear {
                                                     force_clear = true;
                                                     pending_redraw_unlock |=
-                                                        (eink_mode, eink_color) == prev_eink;
+                                                        (eink_mode, eink_color, compact_mode)
+                                                            == (
+                                                                prev_eink.0,
+                                                                prev_eink.1,
+                                                                prev_compact,
+                                                            );
                                                 }
                                             }
                                             _ => {}
@@ -6742,7 +6761,8 @@ fn run_app_loop(
                             }
                             if action_force_clear {
                                 force_clear = true;
-                                pending_redraw_unlock |= (eink_mode, eink_color) == prev_eink;
+                                pending_redraw_unlock |= (eink_mode, eink_color, compact_mode)
+                                    == (prev_eink.0, prev_eink.1, prev_compact);
                             }
                         }
                         _ => {}
@@ -6993,6 +7013,7 @@ fn run_app_loop(
                 })
                 .unwrap_or(false);
 
+        let mut promoted_compact_view = None;
         promote_due_pty_dirty_with_timestamps(
             eink_mode,
             eink_color,
@@ -7016,6 +7037,7 @@ fn run_app_loop(
             allow_vt_tail_fallback,
             now_secs_pre,
             utc_offset_pre,
+            Some(&mut promoted_compact_view),
         );
 
         let cur_agent = active_addr
@@ -7044,23 +7066,26 @@ fn run_app_loop(
                 && pre_is_agent
                 && !matches!(modal, Modal::TabOverview { .. } | Modal::Reader { .. })
             {
-                active_addr
-                    .as_ref()
-                    .and_then(|a| attached_map.get_mut(a))
-                    .and_then(|att| {
-                        build_compact_vt_view(
-                            att.parser.screen_mut(),
-                            active_row_start,
-                            term_rect.height,
-                            term_rect.width,
-                            scrollback_offset,
-                            eink_mode && eink_color,
-                            pre_ts_entries,
-                            allow_vt_tail_fallback && scrollback_offset == 0,
-                            now_secs_pre,
-                            utc_offset_pre,
-                        )
-                    })
+                promoted_compact_view.take().or_else(|| {
+                    active_addr
+                        .as_ref()
+                        .and_then(|a| attached_map.get_mut(a))
+                        .and_then(|att| {
+                            build_compact_vt_view(
+                                att.parser.screen_mut(),
+                                active_row_start,
+                                term_rect.height,
+                                term_rect.width,
+                                scrollback_offset,
+                                eink_mode,
+                                eink_color,
+                                pre_ts_entries,
+                                allow_vt_tail_fallback && scrollback_offset == 0,
+                                now_secs_pre,
+                                utc_offset_pre,
+                            )
+                        })
+                })
             } else {
                 None
             };
@@ -10635,7 +10660,37 @@ mod tests {
             assert_eq!(out, KeyOutcome::UiChanged);
         }
         assert!(compact_mode);
+        assert!(
+            force_clear,
+            "ToggleCompact in E-Ink should request force_clear"
+        );
         assert!(matches!(modal, Modal::Help));
+
+        // ToggleCompact in Normal mode does NOT set force_clear
+        let mut normal_eink = false;
+        let mut normal_force_clear = false;
+        let mut normal_compact = true;
+        execute_action_full_with_timestamps(
+            Action::ToggleCompact,
+            &core,
+            &mut world,
+            None,
+            "ctrl+b",
+            &mut sidebar_open,
+            &mut scrollback_offset,
+            &mut modal,
+            term_rect,
+            term_rect,
+            &mut normal_eink,
+            &mut eink_color,
+            &mut normal_compact,
+            &mut normal_force_clear,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!normal_compact);
+        assert!(!normal_force_clear);
 
         // E-Ink zero-diff suppression in compact mode elides spinner-only updates
         modal = Modal::None;
@@ -10649,6 +10704,7 @@ mod tests {
             10,
             60,
             0,
+            true,
             false,
             &[],
             false,
@@ -10674,6 +10730,7 @@ mod tests {
                 t0 + Duration::from_millis(50),
             );
 
+        let mut promoted_cv = None;
         promote_due_pty_dirty_with_timestamps(
             true,
             false,
@@ -10697,12 +10754,48 @@ mod tests {
             false,
             0,
             0,
+            Some(&mut promoted_cv),
         );
         assert!(
             !dirty,
             "spinner-only tick in compact E-Ink should be suppressed"
         );
         assert!(!pty_dirty);
+        assert!(promoted_cv.is_none());
+
+        // Real change promotes dirty = true and hands back reusable CompactVtView
+        attached_map
+            .get_mut("hc://term-1")
+            .unwrap()
+            .process_vt_bytes_at(b"Done.\r\n", t0 + Duration::from_millis(350));
+        pty_dirty = true;
+        promote_due_pty_dirty_with_timestamps(
+            true,
+            false,
+            Duration::from_millis(250),
+            t0 + Duration::from_millis(650),
+            &mut pty_dirty,
+            &mut pty_pacer,
+            &mut dirty,
+            &mut last_draw_at,
+            &last_eink_snap,
+            Some("hc://term-1"),
+            &mut attached_map,
+            term_rect,
+            &mut scrollback_offset,
+            &modal,
+            &None,
+            false,
+            true,
+            true,
+            &[],
+            false,
+            0,
+            0,
+            Some(&mut promoted_cv),
+        );
+        assert!(dirty);
+        assert!(promoted_cv.is_some());
     }
 
     #[test]
