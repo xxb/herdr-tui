@@ -107,6 +107,7 @@ mkdir -p ~/.local/bin && install -m 755 target/release/hct ~/.local/bin/hct
 | `-e, --eink` / `--no-eink` | Enable or disable monochrome E-Ink mode |
 | `--eink-color` / `--no-eink-color` | Enable or disable Kaleido color E-Ink accents (implies `-e`) |
 | `--eink-interval-ms <ms>` | Frame coalescing interval in E-Ink mode (default `250`, max `2000`) |
+| `--compact` / `--no-compact` | Fold contiguous AI process/tool rows into 1 in-place ticker row |
 | `--allow-nested` / `--no-allow-nested` | Allow or block launching inside `hc`, `herdr`, `tmux`, `zellij`, or `screen` |
 | `--version` | Print installed version |
 
@@ -121,6 +122,7 @@ touch_mode = false
 eink = false
 eink_color = false
 eink_interval_ms = 250
+compact = false
 allow_nested = false
 ```
 
@@ -152,6 +154,7 @@ Default prefix is `Ctrl+b` (written `^b` below). Tap `[ ? ]` in the top-right co
 | Page Up / Down | `^b PgUp` / `^b PgDn` | `Shift+PgUp` (`PgUp` / `PgDn` in scrollback) |
 | Built-In Reader | `^b v` | Tap `[ 📖 Reader ]` in `[ ? ]` (`c`/`f`/`Tab` Clean/Full, `r` refresh, `l` latest) |
 | E-Ink / Kaleido Mode | `^b e` / `^b E` | Tap in `[ ? ]` |
+| Compact Process Mode | `^b z` | Tap `[ ≡ Compact ]` in `[ ? ]` |
 | Clean Redraw | `^b r` | Tap `[ ↻ Redraw ]` in `[ ? ]` |
 
 ### Session & Help

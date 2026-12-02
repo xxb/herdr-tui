@@ -24,6 +24,7 @@ pub enum Action {
     ToggleHelp,
     ToggleEink,
     ToggleEinkColor,
+    ToggleCompact,
     RedrawScreen,
     OpenBookReader,
     PageUp,
@@ -66,6 +67,7 @@ pub struct UiFileConfig {
     pub eink: Option<bool>,
     pub eink_color: Option<bool>,
     pub eink_interval_ms: Option<u64>,
+    pub compact: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -180,6 +182,7 @@ pub fn match_prefix_action(ev: &KeyEvent, prefix_spec: &str) -> Option<Action> {
         KeyCode::Char('?') => Some(Action::ToggleHelp),
         KeyCode::Char('e') => Some(Action::ToggleEink),
         KeyCode::Char('E') => Some(Action::ToggleEinkColor),
+        KeyCode::Char('z') => Some(Action::ToggleCompact),
         KeyCode::Char('r') => Some(Action::RedrawScreen),
         KeyCode::Char('v') => Some(Action::OpenBookReader),
         KeyCode::PageUp => Some(Action::PageUp),
@@ -345,16 +348,19 @@ mod tests {
         assert_eq!(default_cfg.ui.eink, None);
         assert_eq!(default_cfg.ui.eink_color, None);
         assert_eq!(default_cfg.ui.eink_interval_ms, None);
+        assert_eq!(default_cfg.ui.compact, None);
 
         let nested_cfg: FileConfig = toml::from_str("[ui]\nallow_nested = true\n").unwrap();
         assert_eq!(nested_cfg.ui.allow_nested, Some(true));
 
-        let eink_cfg: FileConfig =
-            toml::from_str("[ui]\neink = true\neink_color = true\neink_interval_ms = 300\n")
-                .unwrap();
+        let eink_cfg: FileConfig = toml::from_str(
+            "[ui]\neink = true\neink_color = true\neink_interval_ms = 300\ncompact = true\n",
+        )
+        .unwrap();
         assert_eq!(eink_cfg.ui.eink, Some(true));
         assert_eq!(eink_cfg.ui.eink_color, Some(true));
         assert_eq!(eink_cfg.ui.eink_interval_ms, Some(300));
+        assert_eq!(eink_cfg.ui.compact, Some(true));
     }
 
     #[test]
@@ -405,6 +411,12 @@ mod tests {
         assert_eq!(
             match_prefix_action(&b_lower, "ctrl+b"),
             Some(Action::ToggleSidebar)
+        );
+
+        let z_lower = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
+        assert_eq!(
+            match_prefix_action(&z_lower, "ctrl+b"),
+            Some(Action::ToggleCompact)
         );
     }
 }
