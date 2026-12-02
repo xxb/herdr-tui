@@ -1262,6 +1262,7 @@ impl ReplyTimestampStore {
             }
         }
         if seeded_any {
+            self.last_resume_scan_vt_seq.clear();
             self.prune(now_secs);
             self.save_to_disk(now_secs);
         }
@@ -1295,6 +1296,7 @@ impl ReplyTimestampStore {
             }
             last.context_tokens = Some(ctx.tokens);
             last.context_window = ctx.window;
+            self.last_resume_scan_vt_seq.clear();
             self.prune(now_secs);
             self.save_to_disk(now_secs);
             return true;
@@ -1529,6 +1531,12 @@ impl ReplyTimestampStore {
             if keep {
                 self.pending_anchors.insert(addr, pending);
             }
+        }
+
+        if need_save {
+            // Re-evaluate settled `turn == 0` terminals whenever source cache entries change
+            // (new completions, refined anchors, or newly emerging ambiguity).
+            self.last_resume_scan_vt_seq.clear();
         }
 
         enum ResumeScan {
@@ -3859,5 +3867,118 @@ mod tests {
         assert!(!disk_terms.contains_key("t_new"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cross_terminal_resume_rescans_when_source_cache_changes() {
+        let now = crate::usage::now_unix_secs();
+        let mut store = ReplyTimestampStore::load_from_path(None);
+        let mut world = World::default();
+
+        // `t_src_a` is seeded with `turn == 1` (anchor not attached yet); `t_new` is settled `turn == 0`.
+        let src_a_secs = now.saturating_sub(120);
+        world.terminals.insert(
+            "t_src_a".to_string(),
+            TerminalInfo {
+                address: "t_src_a".to_string(),
+                status_app: Some("antigravity".to_string()),
+                status_word: Some("done".to_string()),
+                status_ms: Some(src_a_secs * 1000),
+                turn: 1,
+                ..Default::default()
+            },
+        );
+        world.terminals.insert(
+            "t_new".to_string(),
+            TerminalInfo {
+                address: "t_new".to_string(),
+                status_app: Some("antigravity".to_string()),
+                status_word: Some("idle".to_string()),
+                turn: 0,
+                ..Default::default()
+            },
+        );
+        store.seed_from_world(&world);
+
+        let mut scr_shared = vt100::Parser::new(nz(8), nz(80), 0);
+        scr_shared.process(b"> Q\r\nConsistent unique tail reply verified cleanly.\r\n\r\n");
+
+        // 1. `t_new` scans first (at vt_seq=1) before `t_src_a` attaches -> nothing recovered yet.
+        let obs_initial = store.observe_world(
+            &world,
+            |addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| {
+                if addr == "t_new" {
+                    cb(scr_shared.screen_mut(), 1);
+                }
+            },
+            Some("t_new"),
+            None,
+            Instant::now(),
+            now,
+        );
+        assert!(!obs_initial.changed);
+        assert!(store.entries_for("t_new").is_empty());
+
+        // 2. `t_src_a` attaches and captures its anchor while `t_new` keeps the exact same vt_seq=1.
+        // Source cache change invalidates `t_new`'s scan cache so `t_new` recovers immediately.
+        let obs_late_anchor = store.observe_world(
+            &world,
+            |addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| match addr {
+                "t_new" => cb(scr_shared.screen_mut(), 1),
+                "t_src_a" => cb(scr_shared.screen_mut(), 1),
+                _ => {}
+            },
+            Some("t_new"),
+            None,
+            Instant::now(),
+            now,
+        );
+        assert!(obs_late_anchor.changed);
+        assert_eq!(store.entries_for("t_new").len(), 1);
+        assert_eq!(store.entries_for("t_new")[0].completed_at_secs, src_a_secs);
+
+        // 3. Another terminal `t_src_b` starts working and completes with the exact same tail while
+        // `t_new` STILL has unchanged vt_seq=1 -> ambiguity invalidates `t_new`'s recovered entry.
+        world.terminals.insert(
+            "t_src_b".to_string(),
+            TerminalInfo {
+                address: "t_src_b".to_string(),
+                status_app: Some("antigravity".to_string()),
+                status_word: Some("working".to_string()),
+                turn: 0,
+                ..Default::default()
+            },
+        );
+        let _ = store.observe_world(
+            &world,
+            |addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| {
+                if addr == "t_new" {
+                    cb(scr_shared.screen_mut(), 1);
+                }
+            },
+            Some("t_new"),
+            None,
+            Instant::now(),
+            now,
+        );
+        world.terminals.get_mut("t_src_b").unwrap().status_word = Some("done".to_string());
+        world.terminals.get_mut("t_src_b").unwrap().turn = 1;
+        let obs_ambig = store.observe_world(
+            &world,
+            |addr: &str, cb: &mut dyn FnMut(&mut vt100::Screen, u64)| match addr {
+                "t_new" => cb(scr_shared.screen_mut(), 1),
+                "t_src_b" => cb(scr_shared.screen_mut(), 1),
+                _ => {}
+            },
+            Some("t_new"),
+            None,
+            Instant::now(),
+            now,
+        );
+        assert!(obs_ambig.changed);
+        assert!(store.entries_for("t_new").is_empty());
+        assert!(store
+            .latest_for_current_turn("t_new", &world.terminals["t_new"])
+            .is_none());
     }
 }
