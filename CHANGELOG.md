@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/xxb/herdr-tui/compare/v0.18.0...v0.19.0) (2026-12-03)
+
+
+### Features
+
+* **timestamps:** recover resumed conversation timestamps across terminals (Fixes [#130](https://github.com/xxb/herdr-tui/issues/130)) ([#131](https://github.com/xxb/herdr-tui/issues/131)) ([cbb5d5b](https://github.com/xxb/herdr-tui/commit/cbb5d5b1e7215af0068c10e910342348fbfb5b1f))
+
 ## [0.18.0](https://github.com/xxb/herdr-tui/compare/v0.17.1...v0.18.0) (2026-12-02)
 
 
