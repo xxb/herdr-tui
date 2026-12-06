@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.1](https://github.com/xxb/herdr-tui/compare/v0.19.0...v0.19.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **keys:** support Kitty/modifyOtherKeys forwarding and legacy C0 Ctrl-digit mapping ([#134](https://github.com/xxb/herdr-tui/issues/134)) ([75877df](https://github.com/xxb/herdr-tui/commit/75877dfb0fcc0cb38521fa2f78fe8aa4c85304a4))
+
 ## [0.19.0](https://github.com/xxb/herdr-tui/compare/v0.18.0...v0.19.0) (2026-12-03)
 
 
