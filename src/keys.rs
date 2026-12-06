@@ -1,6 +1,6 @@
 //! Keybinding configuration (compatible with classic `herdr`) and VT key encoder.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventState, KeyModifiers};
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -99,15 +99,24 @@ impl FileConfig {
 fn ctrl_char_byte(c: char) -> Option<u8> {
     match c.to_ascii_lowercase() {
         lower @ 'a'..='z' => Some((lower as u8) - b'a' + 1),
-        '@' | ' ' => Some(0x00),
-        '[' => Some(0x1b),
-        '\\' => Some(0x1c),
-        ']' => Some(0x1d),
-        '^' => Some(0x1e),
-        '_' | '/' => Some(0x1f),
-        '?' => Some(0x7f),
+        '@' | ' ' | '2' => Some(0x00),
+        '[' | '3' => Some(0x1b),
+        '\\' | '4' => Some(0x1c),
+        ']' | '5' => Some(0x1d),
+        '^' | '6' => Some(0x1e),
+        '_' | '/' | '7' => Some(0x1f),
+        '?' | '8' => Some(0x7f),
         _ => None,
     }
+}
+
+pub const KITTY_FLAG_DISAMBIGUATE: u8 = 1;
+pub const KITTY_SUPPORTED_MASK: u8 = KITTY_FLAG_DISAMBIGUATE;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TerminalKeyboardMode {
+    pub app_cursor: bool,
+    pub kitty_flags: u8,
 }
 
 fn parse_prefix_ctrl_char(prefix_spec: &str) -> char {
@@ -130,9 +139,10 @@ pub fn is_prefix_key(ev: &KeyEvent, prefix_spec: &str) -> bool {
         && matches!(ev.code, KeyCode::Char(c) if c.to_ascii_lowercase() == target)
 }
 
-pub fn prefix_bytes(prefix_spec: &str) -> Vec<u8> {
+pub fn prefix_bytes_with_mode(prefix_spec: &str, mode: TerminalKeyboardMode) -> Vec<u8> {
     let target = parse_prefix_ctrl_char(prefix_spec);
-    vec![ctrl_char_byte(target).unwrap_or(0x02)]
+    let ev = KeyEvent::new(KeyCode::Char(target), KeyModifiers::CONTROL);
+    encode_key_event_with_mode(&ev, mode)
 }
 
 /// Direct (non-prefix) global shortcuts (compatible with classic `herdr` & `~/.config/herdr/config.toml`).
@@ -192,20 +202,104 @@ pub fn match_prefix_action(ev: &KeyEvent, prefix_spec: &str) -> Option<Action> {
     }
 }
 
+fn modifier_param(shift: bool, alt: bool, ctrl: bool, super_mod: bool) -> u8 {
+    1 + u8::from(shift) + (u8::from(alt) * 2) + (u8::from(ctrl) * 4) + (u8::from(super_mod) * 8)
+}
+
+fn special_key_code(code: KeyCode) -> Option<u16> {
+    match code {
+        KeyCode::Enter => Some(13),
+        KeyCode::Tab | KeyCode::BackTab => Some(9),
+        KeyCode::Backspace => Some(127),
+        KeyCode::Esc => Some(27),
+        _ => None,
+    }
+}
+
+fn kitty_keypad_code(code: KeyCode) -> Option<u32> {
+    match code {
+        KeyCode::Char(c @ '0'..='9') => Some(57399 + (c as u32 - '0' as u32)),
+        KeyCode::Char('.') => Some(57409),
+        KeyCode::Char('/') => Some(57410),
+        KeyCode::Char('*') => Some(57411),
+        KeyCode::Char('-') => Some(57412),
+        KeyCode::Char('+') => Some(57413),
+        KeyCode::Enter => Some(57414),
+        KeyCode::Char('=') => Some(57415),
+        KeyCode::Char(',') => Some(57416),
+        KeyCode::Left => Some(57417),
+        KeyCode::Right => Some(57418),
+        KeyCode::Up => Some(57419),
+        KeyCode::Down => Some(57420),
+        KeyCode::PageUp => Some(57421),
+        KeyCode::PageDown => Some(57422),
+        KeyCode::Home => Some(57423),
+        KeyCode::End => Some(57424),
+        KeyCode::Insert => Some(57425),
+        KeyCode::Delete => Some(57426),
+        KeyCode::KeypadBegin => Some(57427),
+        _ => None,
+    }
+}
+
+fn kitty_extra_functional_code(code: KeyCode) -> Option<u32> {
+    match code {
+        KeyCode::F(n @ 13..=35) => Some(57376 + u32::from(n - 13)),
+        KeyCode::PrintScreen => Some(57361),
+        KeyCode::Pause => Some(57362),
+        KeyCode::Menu => Some(57363),
+        KeyCode::KeypadBegin => Some(57427),
+        _ => None,
+    }
+}
+
 /// Encode a `crossterm` `KeyEvent` into standard xterm/VT bytes for the active PTY.
+#[cfg(test)]
 pub fn encode_key_event(ev: &KeyEvent, app_cursor: bool) -> Vec<u8> {
+    encode_key_event_with_mode(
+        ev,
+        TerminalKeyboardMode {
+            app_cursor,
+            ..Default::default()
+        },
+    )
+}
+
+/// Encode a `crossterm` `KeyEvent` honoring the child PTY's negotiated Kitty keyboard mode.
+pub fn encode_key_event_with_mode(ev: &KeyEvent, mode: TerminalKeyboardMode) -> Vec<u8> {
     let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
     let alt = ev.modifiers.contains(KeyModifiers::ALT);
     let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
-    let xterm_mod = 1 + u8::from(shift) + (u8::from(alt) * 2) + (u8::from(ctrl) * 4);
+    let super_mod = ev.modifiers.contains(KeyModifiers::SUPER);
+    let xterm_mod = modifier_param(shift, alt, ctrl, super_mod);
+    let kitty_disambiguate = (mode.kitty_flags & KITTY_FLAG_DISAMBIGUATE) != 0;
+
+    let encode_kitty_u = |code: u32| -> Vec<u8> {
+        if xterm_mod > 1 {
+            format!("\x1b[{code};{xterm_mod}u").into_bytes()
+        } else {
+            format!("\x1b[{code}u").into_bytes()
+        }
+    };
+
+    if kitty_disambiguate {
+        if ev.state.contains(KeyEventState::KEYPAD) {
+            if let Some(code) = kitty_keypad_code(ev.code) {
+                return encode_kitty_u(code);
+            }
+        }
+        if let Some(code) = kitty_extra_functional_code(ev.code) {
+            return encode_kitty_u(code);
+        }
+    }
 
     let encode_cursor_key = |final_char: char| -> Vec<u8> {
         if xterm_mod > 1 {
             format!("\x1b[1;{xterm_mod}{final_char}").into_bytes()
-        } else if app_cursor {
-            format!("\x1bO{final_char}").into_bytes()
-        } else {
+        } else if kitty_disambiguate || !mode.app_cursor {
             format!("\x1b[{final_char}").into_bytes()
+        } else {
+            format!("\x1bO{final_char}").into_bytes()
         }
     };
 
@@ -229,6 +323,9 @@ pub fn encode_key_event(ev: &KeyEvent, app_cursor: bool) -> Vec<u8> {
         KeyCode::PageUp => return encode_tilde_key(5),
         KeyCode::PageDown => return encode_tilde_key(6),
         KeyCode::F(n) => {
+            if kitty_disambiguate && n == 3 {
+                return encode_tilde_key(13);
+            }
             let ss3_char = match n {
                 1 => Some('P'),
                 2 => Some('Q'),
@@ -239,6 +336,8 @@ pub fn encode_key_event(ev: &KeyEvent, app_cursor: bool) -> Vec<u8> {
             if let Some(ch) = ss3_char {
                 return if xterm_mod > 1 {
                     format!("\x1b[1;{xterm_mod}{ch}").into_bytes()
+                } else if kitty_disambiguate {
+                    format!("\x1b[{ch}").into_bytes()
                 } else {
                     format!("\x1bO{ch}").into_bytes()
                 };
@@ -259,40 +358,79 @@ pub fn encode_key_event(ev: &KeyEvent, app_cursor: bool) -> Vec<u8> {
         _ => {}
     }
 
-    let mut out = Vec::new();
-    if alt {
-        out.push(0x1b);
-    }
-
-    match ev.code {
-        KeyCode::Char(c) => {
-            if ctrl {
-                if let Some(b) = ctrl_char_byte(c) {
-                    out.push(b);
-                    return out;
+    if let Some(special_code) = special_key_code(ev.code) {
+        if ev.code == KeyCode::Esc {
+            if kitty_disambiguate {
+                return if xterm_mod > 1 {
+                    format!("\x1b[27;{xterm_mod}u").into_bytes()
+                } else {
+                    b"\x1b[27u".to_vec()
+                };
+            }
+            return if alt { vec![0x1b, 0x1b] } else { vec![0x1b] };
+        }
+        let effective_shift = shift || matches!(ev.code, KeyCode::BackTab);
+        let effective_mod = modifier_param(effective_shift, alt, ctrl, super_mod);
+        let is_shift_only_tab = matches!(ev.code, KeyCode::Tab | KeyCode::BackTab)
+            && effective_shift
+            && !alt
+            && !ctrl
+            && !super_mod;
+        if effective_mod > 1 && kitty_disambiguate {
+            return if is_shift_only_tab {
+                b"\x1b[Z".to_vec()
+            } else {
+                format!("\x1b[{special_code};{effective_mod}u").into_bytes()
+            };
+        }
+        let mut out = Vec::new();
+        if alt {
+            out.push(0x1b);
+        }
+        match ev.code {
+            KeyCode::Enter => out.push(b'\r'),
+            KeyCode::Backspace => out.push(if ctrl { 0x17 } else { 0x7f }),
+            KeyCode::Tab => {
+                if effective_shift {
+                    out.extend_from_slice(b"\x1b[Z");
+                } else {
+                    out.push(b'\t');
                 }
             }
-            let mut buf = [0u8; 4];
-            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
+            _ => {}
         }
-        KeyCode::Enter => out.push(b'\r'),
-        KeyCode::Backspace => {
-            if ctrl {
-                out.push(0x17); // Ctrl+W
+        return out;
+    }
+
+    let mut out = Vec::new();
+    if let KeyCode::Char(c) = ev.code {
+        let has_non_shift = ctrl || alt || super_mod;
+        if kitty_disambiguate && has_non_shift {
+            let (base, effective_shift) = if c.is_ascii_uppercase() {
+                (c.to_ascii_lowercase(), true)
             } else {
-                out.push(0x7f);
+                (c, shift)
+            };
+            let effective_mod = modifier_param(effective_shift, alt, ctrl, super_mod);
+            return format!("\x1b[{};{}u", base as u32, effective_mod).into_bytes();
+        }
+        if alt {
+            out.push(0x1b);
+        }
+        if ctrl {
+            if let Some(b) = ctrl_char_byte(c) {
+                out.push(b);
+                return out;
             }
         }
-        KeyCode::Tab => {
-            if shift {
-                out.extend_from_slice(b"\x1b[Z");
-            } else {
-                out.push(b'\t');
-            }
-        }
-        KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
-        KeyCode::Esc => out.push(0x1b),
-        _ => {}
+        let legacy_char = if shift && !ctrl && c.is_ascii_lowercase() {
+            c.to_ascii_uppercase()
+        } else {
+            c
+        };
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(legacy_char.encode_utf8(&mut buf).as_bytes());
     }
     out
 }
@@ -417,6 +555,223 @@ mod tests {
         assert_eq!(
             match_prefix_action(&z_lower, "ctrl+b"),
             Some(Action::ToggleCompact)
+        );
+    }
+
+    #[test]
+    fn legacy_ctrl_digit_aliases_emit_c0_control_bytes() {
+        for (ch, expected) in [
+            ('2', 0x00),
+            ('3', 0x1b),
+            ('4', 0x1c),
+            ('5', 0x1d),
+            ('6', 0x1e),
+            ('7', 0x1f),
+            ('8', 0x7f),
+            ('/', 0x1f),
+        ] {
+            let ev = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+            assert_eq!(encode_key_event(&ev, false), vec![expected]);
+        }
+    }
+
+    #[test]
+    fn encode_key_event_with_mode_supports_kitty_and_modify_other_keys() {
+        let kitty1 = TerminalKeyboardMode {
+            app_cursor: true,
+            kitty_flags: KITTY_FLAG_DISAMBIGUATE,
+        };
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL),
+                kitty1,
+            ),
+            b"\x1b[47;5u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(
+                    KeyCode::Char('/'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                kitty1,
+            ),
+            b"\x1b[47;6u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(KeyCode::Char('7'), KeyModifiers::CONTROL),
+                kitty1,
+            ),
+            b"\x1b[55;5u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(
+                    KeyCode::Char('6'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                kitty1,
+            ),
+            b"\x1b[54;6u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(
+                    KeyCode::Char('A'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                kitty1,
+            ),
+            b"\x1b[97;6u"
+        );
+        // Non-US layout unshifted punctuation (e.g. AZERTY '&' with Ctrl+Shift) preserves code point 38
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(
+                    KeyCode::Char('&'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                kitty1,
+            ),
+            b"\x1b[38;6u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), kitty1),
+            b"\x1b[27u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), kitty1),
+            b"\x1b[13;2u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&KeyEvent::new(KeyCode::Tab, KeyModifiers::ALT), kitty1),
+            b"\x1b[9;3u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), kitty1),
+            b"\x1b[A"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), kitty1),
+            b"\x1b[P"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE), kitty1),
+            b"\x1b[13~"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&KeyEvent::new(KeyCode::F(3), KeyModifiers::SHIFT), kitty1),
+            b"\x1b[13;2~"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), kitty1),
+            b"\x1b[Z"
+        );
+
+        // Alt+Shift+A arriving natively as Char('A')+ALT (legacy outer) or Char('a')+ALT|SHIFT (disambiguated outer)
+        let legacy = TerminalKeyboardMode::default();
+        for ev in [
+            KeyEvent::new(KeyCode::Char('A'), KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        ] {
+            assert_eq!(encode_key_event_with_mode(&ev, legacy), b"\x1bA");
+            assert_eq!(encode_key_event_with_mode(&ev, kitty1), b"\x1b[97;4u");
+        }
+        // Native legacy outer Alt+Shift+/ (e.g. ESC ?) preserves shifted punctuation
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(KeyCode::Char('?'), KeyModifiers::ALT),
+                legacy
+            ),
+            b"\x1b?"
+        );
+
+        // Ctrl+Shift+A arriving as Char('A')+CONTROL
+        let ctrl_shift_a = KeyEvent::new(KeyCode::Char('A'), KeyModifiers::CONTROL);
+        assert_eq!(
+            encode_key_event_with_mode(&ctrl_shift_a, kitty1),
+            b"\x1b[97;6u"
+        );
+
+        // Mode-aware prefix forwarding for ctrl+b and ctrl+/
+        assert_eq!(prefix_bytes_with_mode("ctrl+b", legacy), b"\x02");
+        assert_eq!(prefix_bytes_with_mode("ctrl+b", kitty1), b"\x1b[98;5u");
+        assert_eq!(prefix_bytes_with_mode("ctrl+/", legacy), b"\x1f");
+        assert_eq!(prefix_bytes_with_mode("ctrl+/", kitty1), b"\x1b[47;5u");
+
+        // Keypad and extended functional keys preserve dedicated Kitty codes under disambiguation
+        let keypad_enter = KeyEvent::new_with_kind_and_state(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Press,
+            KeyEventState::KEYPAD,
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&keypad_enter, kitty1),
+            b"\x1b[57414u"
+        );
+        assert_eq!(encode_key_event_with_mode(&keypad_enter, legacy), b"\r");
+        let shift_keypad_enter = KeyEvent::new_with_kind_and_state(
+            KeyCode::Enter,
+            KeyModifiers::SHIFT,
+            crossterm::event::KeyEventKind::Press,
+            KeyEventState::KEYPAD,
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&shift_keypad_enter, kitty1),
+            b"\x1b[57414;2u"
+        );
+        let keypad_left = KeyEvent::new_with_kind_and_state(
+            KeyCode::Left,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Press,
+            KeyEventState::KEYPAD,
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&keypad_left, kitty1),
+            b"\x1b[57417u"
+        );
+        let ctrl_keypad_left = KeyEvent::new_with_kind_and_state(
+            KeyCode::Left,
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Press,
+            KeyEventState::KEYPAD,
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&ctrl_keypad_left, kitty1),
+            b"\x1b[57417;5u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(KeyCode::KeypadBegin, KeyModifiers::NONE),
+                kitty1,
+            ),
+            b"\x1b[57427u"
+        );
+        let ctrl_keypad_5 = KeyEvent::new_with_kind_and_state(
+            KeyCode::Char('5'),
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Press,
+            KeyEventState::KEYPAD,
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&ctrl_keypad_5, kitty1),
+            b"\x1b[57404;5u"
+        );
+        let ctrl_keypad_slash = KeyEvent::new_with_kind_and_state(
+            KeyCode::Char('/'),
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Press,
+            KeyEventState::KEYPAD,
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&ctrl_keypad_slash, kitty1),
+            b"\x1b[57410;5u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&KeyEvent::new(KeyCode::F(13), KeyModifiers::NONE), kitty1),
+            b"\x1b[57376u"
         );
     }
 }
