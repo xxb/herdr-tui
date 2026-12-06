@@ -638,7 +638,6 @@ struct AttachedTerminal {
     kitty_main_stack: Vec<u8>,
     kitty_alt_flags: u8,
     kitty_alt_stack: Vec<u8>,
-    modify_other_keys: u8,
 }
 
 const VIEWPORT_FENCE_LOOKBACK: usize = 200;
@@ -653,18 +652,14 @@ fn parse_first_usize_param(bytes: &[u8]) -> Option<usize> {
     std::str::from_utf8(digits).ok()?.parse::<usize>().ok()
 }
 
-fn parse_csi_u8_pair(bytes: &[u8]) -> (Option<u8>, Option<u8>) {
+fn parse_csi_u32_pair(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
     let mut parts = bytes.split(|&b| b == b';');
-    let parse_part = |part: Option<&[u8]>| -> Option<u8> {
+    let parse_part = |part: Option<&[u8]>| -> Option<u32> {
         let digits = part?.split(|&b| b == b':').next()?;
         if digits.is_empty() {
             return None;
         }
-        std::str::from_utf8(digits)
-            .ok()?
-            .parse::<u32>()
-            .ok()
-            .map(|v| v.min(u8::MAX as u32) as u8)
+        std::str::from_utf8(digits).ok()?.parse::<u32>().ok()
     };
     (parse_part(parts.next()), parse_part(parts.next()))
 }
@@ -730,7 +725,6 @@ impl AttachedTerminal {
             kitty_main_stack: Vec::new(),
             kitty_alt_flags: 0,
             kitty_alt_stack: Vec::new(),
-            modify_other_keys: 0,
         }
     }
 
@@ -743,7 +737,6 @@ impl AttachedTerminal {
             } else {
                 self.kitty_main_flags
             },
-            modify_other_keys: self.modify_other_keys,
         }
     }
 
@@ -752,7 +745,6 @@ impl AttachedTerminal {
         self.kitty_main_stack.clear();
         self.kitty_alt_flags = 0;
         self.kitty_alt_stack.clear();
-        self.modify_other_keys = 0;
     }
 
     fn handle_keyboard_protocol_csi(&mut self, params: &[u8], final_byte: u8) {
@@ -771,7 +763,8 @@ impl AttachedTerminal {
                     active_stack.remove(0);
                 }
                 active_stack.push(*active_flags);
-                *active_flags = parse_csi_u8_pair(rest).0.unwrap_or(0) & KITTY_SUPPORTED_MASK;
+                *active_flags = (parse_csi_u32_pair(rest).0.unwrap_or(0)
+                    & u32::from(KITTY_SUPPORTED_MASK)) as u8;
             }
             (b'<', b'u') => {
                 let count = parse_first_usize_param(rest).unwrap_or(1).max(1);
@@ -787,22 +780,12 @@ impl AttachedTerminal {
                 }
             }
             (b'=', b'u') => {
-                let (flags_opt, mode_opt) = parse_csi_u8_pair(rest);
-                let masked = flags_opt.unwrap_or(0) & KITTY_SUPPORTED_MASK;
+                let (flags_opt, mode_opt) = parse_csi_u32_pair(rest);
+                let masked = (flags_opt.unwrap_or(0) & u32::from(KITTY_SUPPORTED_MASK)) as u8;
                 match mode_opt.unwrap_or(1) {
                     2 => *active_flags |= masked,
                     3 => *active_flags &= !masked,
                     _ => *active_flags = masked,
-                }
-            }
-            (b'>', b'm') => {
-                if rest.is_empty() {
-                    self.modify_other_keys = 0;
-                } else {
-                    let (resource_opt, value_opt) = parse_csi_u8_pair(rest);
-                    if resource_opt == Some(4) {
-                        self.modify_other_keys = value_opt.unwrap_or(0).min(2);
-                    }
                 }
             }
             _ => {}
@@ -1157,7 +1140,7 @@ impl AttachedTerminal {
                             if params
                                 .first()
                                 .is_some_and(|&b| matches!(b, b'>' | b'<' | b'='))
-                                && matches!(final_byte, b'u' | b'm')
+                                && final_byte == b'u'
                             {
                                 if plain_start < i {
                                     self.parser.process(&clean[plain_start..i]);
@@ -2336,7 +2319,7 @@ impl OuterKeyboardSync {
             return 0;
         }
         match mode {
-            Some(m) if m.kitty_flags != 0 || m.modify_other_keys > 0 => KITTY_FLAG_DISAMBIGUATE,
+            Some(m) if m.kitty_flags != 0 => KITTY_FLAG_DISAMBIGUATE,
             _ => 0,
         }
     }
@@ -14639,14 +14622,18 @@ mod tests {
     }
 
     #[test]
-    fn attached_terminal_tracks_kitty_and_modify_other_keys_with_alt_screen_and_resets() {
+    fn attached_terminal_tracks_kitty_keyboard_modes_with_alt_screen_and_resets() {
         let mut att = AttachedTerminal::new(1, 80, 24);
         assert_eq!(att.keyboard_mode(), TerminalKeyboardMode::default());
 
-        // Set / Push / Pop Kitty flags (masked to supported disambiguate flag) and confirm bounded pop
+        // Set / Push / Pop Kitty flags (masked bit-accurately to supported disambiguate flag) and confirm bounded pop
         att.process_vt_bytes(b"\x1b[=1;1u");
         assert_eq!(att.keyboard_mode().kitty_flags, 1);
         att.process_vt_bytes(b"\x1b[>0u");
+        assert_eq!(att.keyboard_mode().kitty_flags, 0);
+        att.process_vt_bytes(b"\x1b[<1u");
+        assert_eq!(att.keyboard_mode().kitty_flags, 1);
+        att.process_vt_bytes(b"\x1b[>512u");
         assert_eq!(att.keyboard_mode().kitty_flags, 0);
         att.process_vt_bytes(b"\x1b[<1u");
         assert_eq!(att.keyboard_mode().kitty_flags, 1);
@@ -14669,21 +14656,14 @@ mod tests {
         att.process_vt_bytes(b"\x1b[<2147483647u");
         assert_eq!(att.keyboard_mode().kitty_flags, 0);
 
-        // modifyOtherKeys negotiation & resets (CSI > 4 m, CSI > m, DECSTR, RIS)
-        att.process_vt_bytes(b"\x1b[>4;2m");
-        assert_eq!(att.keyboard_mode().modify_other_keys, 2);
-        att.process_vt_bytes(b"\x1b[>4m");
-        assert_eq!(att.keyboard_mode().modify_other_keys, 0);
-        att.process_vt_bytes(b"\x1b[>4;2m\x1b[>m");
-        assert_eq!(att.keyboard_mode().modify_other_keys, 0);
-
-        att.process_vt_bytes(b"\x1b[>5u\x1b[>4;2m\x1b[!p");
+        // Resets (DECSTR, RIS) clear both main and alt stacks
+        att.process_vt_bytes(b"\x1b[>5u\x1b[!p");
         assert_eq!(att.keyboard_mode(), TerminalKeyboardMode::default());
         att.process_vt_bytes(b"\x1b[?1049h");
         assert_eq!(att.keyboard_mode().kitty_flags, 0);
         att.process_vt_bytes(b"\x1b[?1049l");
 
-        att.process_vt_bytes(b"\x1b[>5u\x1b[>4;2m\x1bc");
+        att.process_vt_bytes(b"\x1b[>5u\x1bc");
         assert_eq!(att.keyboard_mode(), TerminalKeyboardMode::default());
     }
 
@@ -14707,10 +14687,6 @@ mod tests {
             kitty_flags: KITTY_FLAG_DISAMBIGUATE,
             ..Default::default()
         };
-        let mok = TerminalKeyboardMode {
-            modify_other_keys: 2,
-            ..Default::default()
-        };
 
         let mut disabled = OuterKeyboardSync::new(false);
         assert_eq!(disabled.sync_sequence(Some(kitty), false), None);
@@ -14722,13 +14698,13 @@ mod tests {
             sync.sync_sequence(Some(kitty), false).as_deref(),
             Some("\x1b[=1;1u")
         );
-        assert_eq!(sync.sync_sequence(Some(mok), false), None);
+        assert_eq!(sync.sync_sequence(Some(kitty), false), None);
         assert_eq!(
-            sync.sync_sequence(Some(mok), true).as_deref(),
+            sync.sync_sequence(Some(kitty), true).as_deref(),
             Some("\x1b[=0;1u")
         );
         assert_eq!(
-            sync.sync_sequence(Some(mok), false).as_deref(),
+            sync.sync_sequence(Some(kitty), false).as_deref(),
             Some("\x1b[=1;1u")
         );
         assert_eq!(

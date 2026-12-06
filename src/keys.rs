@@ -117,7 +117,6 @@ pub const KITTY_SUPPORTED_MASK: u8 = KITTY_FLAG_DISAMBIGUATE;
 pub struct TerminalKeyboardMode {
     pub app_cursor: bool,
     pub kitty_flags: u8,
-    pub modify_other_keys: u8,
 }
 
 fn parse_prefix_ctrl_char(prefix_spec: &str) -> char {
@@ -237,7 +236,6 @@ pub fn encode_key_event_with_mode(ev: &KeyEvent, mode: TerminalKeyboardMode) -> 
     let super_mod = ev.modifiers.contains(KeyModifiers::SUPER);
     let xterm_mod = modifier_param(shift, alt, ctrl, super_mod);
     let kitty_disambiguate = (mode.kitty_flags & KITTY_FLAG_DISAMBIGUATE) != 0;
-    let mok = mode.modify_other_keys;
 
     let encode_cursor_key = |final_char: char| -> Vec<u8> {
         if xterm_mod > 1 {
@@ -313,9 +311,6 @@ pub fn encode_key_event_with_mode(ev: &KeyEvent, mode: TerminalKeyboardMode) -> 
                     b"\x1b[27u".to_vec()
                 };
             }
-            if mok >= 1 && xterm_mod > 1 {
-                return format!("\x1b[27;{xterm_mod};27~").into_bytes();
-            }
             return if alt { vec![0x1b, 0x1b] } else { vec![0x1b] };
         }
         let effective_shift = shift || matches!(ev.code, KeyCode::BackTab);
@@ -325,17 +320,12 @@ pub fn encode_key_event_with_mode(ev: &KeyEvent, mode: TerminalKeyboardMode) -> 
             && !alt
             && !ctrl
             && !super_mod;
-        if effective_mod > 1 {
-            if kitty_disambiguate {
-                return if is_shift_only_tab {
-                    b"\x1b[Z".to_vec()
-                } else {
-                    format!("\x1b[{special_code};{effective_mod}u").into_bytes()
-                };
-            }
-            if mok >= 2 || (mok == 1 && !is_shift_only_tab) {
-                return format!("\x1b[27;{effective_mod};{special_code}~").into_bytes();
-            }
+        if effective_mod > 1 && kitty_disambiguate {
+            return if is_shift_only_tab {
+                b"\x1b[Z".to_vec()
+            } else {
+                format!("\x1b[{special_code};{effective_mod}u").into_bytes()
+            };
         }
         let mut out = Vec::new();
         if alt {
@@ -368,27 +358,6 @@ pub fn encode_key_event_with_mode(ev: &KeyEvent, mode: TerminalKeyboardMode) -> 
             };
             let effective_mod = modifier_param(effective_shift, alt, ctrl, super_mod);
             return format!("\x1b[{};{}u", base as u32, effective_mod).into_bytes();
-        }
-        let effective_shift = shift || c.is_ascii_uppercase();
-        let mok_mod = modifier_param(effective_shift, alt, ctrl, super_mod);
-        let mok_char = if shift && c.is_ascii_lowercase() {
-            c.to_ascii_uppercase()
-        } else {
-            c
-        };
-        let ctrl_legacy_mok1_exempt = ctrl
-            && !alt
-            && !effective_shift
-            && !super_mod
-            && (c.is_ascii_lowercase()
-                || matches!(
-                    c,
-                    ' ' | '@' | '[' | '\\' | ']' | '^' | '_' | '2' | '3' | '4' | '5' | '6' | '8'
-                ));
-        let mok_applies = (mok >= 2 && ((shift && c == ' ') || has_non_shift))
-            || (mok == 1 && has_non_shift && !ctrl_legacy_mok1_exempt);
-        if !kitty_disambiguate && mok_applies {
-            return format!("\x1b[27;{};{}~", mok_mod, mok_char as u32).into_bytes();
         }
         if alt {
             out.push(0x1b);
@@ -555,7 +524,6 @@ mod tests {
         let kitty1 = TerminalKeyboardMode {
             app_cursor: true,
             kitty_flags: KITTY_FLAG_DISAMBIGUATE,
-            modify_other_keys: 0,
         };
         assert_eq!(
             encode_key_event_with_mode(
@@ -640,92 +608,9 @@ mod tests {
             encode_key_event_with_mode(&KeyEvent::new(KeyCode::F(3), KeyModifiers::SHIFT), kitty1),
             b"\x1b[13;2~"
         );
-
-        let mok2 = TerminalKeyboardMode {
-            app_cursor: false,
-            kitty_flags: 0,
-            modify_other_keys: 2,
-        };
-        let mok1 = TerminalKeyboardMode {
-            app_cursor: false,
-            kitty_flags: 0,
-            modify_other_keys: 1,
-        };
         assert_eq!(
-            encode_key_event_with_mode(
-                &KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL),
-                mok2,
-            ),
-            b"\x1b[27;5;47~"
-        );
-        assert_eq!(
-            encode_key_event_with_mode(
-                &KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT),
-                mok2,
-            ),
-            b"\x1b[27;2;32~"
-        );
-        assert_eq!(
-            encode_key_event_with_mode(&KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), mok2),
-            b"\x1b[27;2;9~"
-        );
-        assert_eq!(
-            encode_key_event_with_mode(&KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), mok1),
+            encode_key_event_with_mode(&KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), kitty1),
             b"\x1b[Z"
-        );
-        assert_eq!(
-            encode_key_event_with_mode(&KeyEvent::new(KeyCode::Tab, KeyModifiers::ALT), mok1),
-            b"\x1b[27;3;9~"
-        );
-        assert_eq!(
-            encode_key_event_with_mode(
-                &KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
-                mok1,
-            ),
-            b"\x00"
-        );
-        assert_eq!(
-            encode_key_event_with_mode(
-                &KeyEvent::new(KeyCode::Char('3'), KeyModifiers::CONTROL),
-                mok1,
-            ),
-            b"\x1b"
-        );
-        assert_eq!(
-            encode_key_event_with_mode(
-                &KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL),
-                mok1,
-            ),
-            b"\x1b[27;5;47~"
-        );
-        assert_eq!(
-            encode_key_event_with_mode(
-                &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
-                mok1,
-            ),
-            b"\x01"
-        );
-        assert_eq!(
-            encode_key_event_with_mode(
-                &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
-                mok2,
-            ),
-            b"\x1b[27;5;97~"
-        );
-        // Plain shifted letter under modifyOtherKeys=2 emits literal character while Shift+Space uses CSI 27
-        assert_eq!(
-            encode_key_event_with_mode(
-                &KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
-                mok2,
-            ),
-            b"A"
-        );
-        assert_eq!(
-            encode_key_event_with_mode(
-                &KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT),
-                mok2,
-            ),
-            b"\x1b[27;2;32~"
         );
 
         // Alt+Shift+A arriving natively as Char('A')+ALT (legacy outer) or Char('a')+ALT|SHIFT (disambiguated outer)
@@ -736,8 +621,6 @@ mod tests {
         ] {
             assert_eq!(encode_key_event_with_mode(&ev, legacy), b"\x1bA");
             assert_eq!(encode_key_event_with_mode(&ev, kitty1), b"\x1b[97;4u");
-            assert_eq!(encode_key_event_with_mode(&ev, mok1), b"\x1b[27;4;65~");
-            assert_eq!(encode_key_event_with_mode(&ev, mok2), b"\x1b[27;4;65~");
         }
         // Native legacy outer Alt+Shift+/ (e.g. ESC ?) preserves shifted punctuation
         assert_eq!(
@@ -754,22 +637,11 @@ mod tests {
             encode_key_event_with_mode(&ctrl_shift_a, kitty1),
             b"\x1b[97;6u"
         );
-        assert_eq!(
-            encode_key_event_with_mode(&ctrl_shift_a, mok1),
-            b"\x1b[27;6;65~"
-        );
-        assert_eq!(
-            encode_key_event_with_mode(&ctrl_shift_a, mok2),
-            b"\x1b[27;6;65~"
-        );
 
         // Mode-aware prefix forwarding for ctrl+b and ctrl+/
         assert_eq!(prefix_bytes_with_mode("ctrl+b", legacy), b"\x02");
         assert_eq!(prefix_bytes_with_mode("ctrl+b", kitty1), b"\x1b[98;5u");
-        assert_eq!(prefix_bytes_with_mode("ctrl+b", mok1), b"\x02");
-        assert_eq!(prefix_bytes_with_mode("ctrl+b", mok2), b"\x1b[27;5;98~");
         assert_eq!(prefix_bytes_with_mode("ctrl+/", legacy), b"\x1f");
         assert_eq!(prefix_bytes_with_mode("ctrl+/", kitty1), b"\x1b[47;5u");
-        assert_eq!(prefix_bytes_with_mode("ctrl+/", mok1), b"\x1b[27;5;47~");
     }
 }
