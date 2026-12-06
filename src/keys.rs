@@ -111,8 +111,7 @@ fn ctrl_char_byte(c: char) -> Option<u8> {
 }
 
 pub const KITTY_FLAG_DISAMBIGUATE: u8 = 1;
-pub const KITTY_FLAG_REPORT_ALTERNATE_KEYS: u8 = 4;
-pub const KITTY_SUPPORTED_MASK: u8 = KITTY_FLAG_DISAMBIGUATE | KITTY_FLAG_REPORT_ALTERNATE_KEYS;
+pub const KITTY_SUPPORTED_MASK: u8 = KITTY_FLAG_DISAMBIGUATE;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TerminalKeyboardMode {
@@ -238,7 +237,6 @@ pub fn encode_key_event_with_mode(ev: &KeyEvent, mode: TerminalKeyboardMode) -> 
     let super_mod = ev.modifiers.contains(KeyModifiers::SUPER);
     let xterm_mod = modifier_param(shift, alt, ctrl, super_mod);
     let kitty_disambiguate = (mode.kitty_flags & KITTY_FLAG_DISAMBIGUATE) != 0;
-    let kitty_alt_keys = (mode.kitty_flags & KITTY_FLAG_REPORT_ALTERNATE_KEYS) != 0;
     let mok = mode.modify_other_keys;
 
     let encode_cursor_key = |final_char: char| -> Vec<u8> {
@@ -363,18 +361,12 @@ pub fn encode_key_event_with_mode(ev: &KeyEvent, mode: TerminalKeyboardMode) -> 
     if let KeyCode::Char(c) = ev.code {
         let has_non_shift = ctrl || alt || super_mod;
         if kitty_disambiguate && has_non_shift {
-            let (base, effective_shift, shifted) = if c.is_ascii_uppercase() {
-                (c.to_ascii_lowercase(), true, Some(c))
+            let (base, effective_shift) = if c.is_ascii_uppercase() {
+                (c.to_ascii_lowercase(), true)
             } else {
-                (c, shift, None)
+                (c, shift)
             };
             let effective_mod = modifier_param(effective_shift, alt, ctrl, super_mod);
-            if kitty_alt_keys {
-                if let Some(alt_ch) = shifted.filter(|&s| s != base) {
-                    return format!("\x1b[{}:{};{}u", base as u32, alt_ch as u32, effective_mod)
-                        .into_bytes();
-                }
-            }
             return format!("\x1b[{};{}u", base as u32, effective_mod).into_bytes();
         }
         let effective_shift = shift || c.is_ascii_uppercase();
@@ -565,17 +557,22 @@ mod tests {
             kitty_flags: KITTY_FLAG_DISAMBIGUATE,
             modify_other_keys: 0,
         };
-        let kitty5 = TerminalKeyboardMode {
-            app_cursor: false,
-            kitty_flags: KITTY_FLAG_DISAMBIGUATE | KITTY_FLAG_REPORT_ALTERNATE_KEYS,
-            modify_other_keys: 0,
-        };
         assert_eq!(
             encode_key_event_with_mode(
                 &KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL),
                 kitty1,
             ),
             b"\x1b[47;5u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(
+                    KeyCode::Char('/'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                kitty1,
+            ),
+            b"\x1b[47;6u"
         );
         assert_eq!(
             encode_key_event_with_mode(
@@ -594,28 +591,6 @@ mod tests {
             ),
             b"\x1b[54;6u"
         );
-        // Omit alternate key for shifted digits/punctuation rather than guessing from a US layout table
-        assert_eq!(
-            encode_key_event_with_mode(
-                &KeyEvent::new(
-                    KeyCode::Char('6'),
-                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
-                ),
-                kitty5,
-            ),
-            b"\x1b[54;6u"
-        );
-        // Preserve genuinely reported shifted uppercase letter as alternate key when Kitty flag 4 is active
-        assert_eq!(
-            encode_key_event_with_mode(
-                &KeyEvent::new(
-                    KeyCode::Char('A'),
-                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
-                ),
-                kitty5,
-            ),
-            b"\x1b[97:65;6u"
-        );
         assert_eq!(
             encode_key_event_with_mode(
                 &KeyEvent::new(
@@ -633,7 +608,7 @@ mod tests {
                     KeyCode::Char('&'),
                     KeyModifiers::CONTROL | KeyModifiers::SHIFT
                 ),
-                kitty5,
+                kitty1,
             ),
             b"\x1b[38;6u"
         );
@@ -753,7 +728,7 @@ mod tests {
             b"\x1b[27;2;32~"
         );
 
-        // Alt+Shift+A arriving with REPORT_ALTERNATE_KEYS (Char('A')+ALT) or DISAMBIGUATE-only (Char('a')+ALT|SHIFT)
+        // Alt+Shift+A arriving natively as Char('A')+ALT (legacy outer) or Char('a')+ALT|SHIFT (disambiguated outer)
         let legacy = TerminalKeyboardMode::default();
         for ev in [
             KeyEvent::new(KeyCode::Char('A'), KeyModifiers::ALT),
@@ -764,30 +739,20 @@ mod tests {
             assert_eq!(encode_key_event_with_mode(&ev, mok1), b"\x1b[27;4;65~");
             assert_eq!(encode_key_event_with_mode(&ev, mok2), b"\x1b[27;4;65~");
         }
+        // Native legacy outer Alt+Shift+/ (e.g. ESC ?) preserves shifted punctuation
         assert_eq!(
             encode_key_event_with_mode(
-                &KeyEvent::new(KeyCode::Char('A'), KeyModifiers::ALT),
-                kitty5
+                &KeyEvent::new(KeyCode::Char('?'), KeyModifiers::ALT),
+                legacy
             ),
-            b"\x1b[97:65;4u"
-        );
-        assert_eq!(
-            encode_key_event_with_mode(
-                &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT | KeyModifiers::SHIFT),
-                kitty5,
-            ),
-            b"\x1b[97;4u"
+            b"\x1b?"
         );
 
-        // Ctrl+Shift+A arriving as Char('A')+CONTROL from REPORT_ALTERNATE_KEYS
+        // Ctrl+Shift+A arriving as Char('A')+CONTROL
         let ctrl_shift_a = KeyEvent::new(KeyCode::Char('A'), KeyModifiers::CONTROL);
         assert_eq!(
             encode_key_event_with_mode(&ctrl_shift_a, kitty1),
             b"\x1b[97;6u"
-        );
-        assert_eq!(
-            encode_key_event_with_mode(&ctrl_shift_a, kitty5),
-            b"\x1b[97:65;6u"
         );
         assert_eq!(
             encode_key_event_with_mode(&ctrl_shift_a, mok1),

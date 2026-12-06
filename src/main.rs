@@ -18,7 +18,8 @@ use crate::compact::{
 use crate::core::{CoreClient, CoreMessage};
 use crate::keys::{
     encode_key_event_with_mode, is_prefix_key, match_direct_action, match_prefix_action,
-    prefix_bytes_with_mode, Action, FileConfig, TerminalKeyboardMode, KITTY_SUPPORTED_MASK,
+    prefix_bytes_with_mode, Action, FileConfig, TerminalKeyboardMode, KITTY_FLAG_DISAMBIGUATE,
+    KITTY_SUPPORTED_MASK,
 };
 use crate::model::{AgentState, EventDisposition, World};
 use crate::timestamps::{
@@ -126,10 +127,7 @@ fn write_terminal_enter_sequence_with_keyboard<W: Write>(
     if enable_kitty_keyboard {
         execute!(
             w,
-            PushKeyboardEnhancementFlags(
-                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS,
-            )
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::empty())
         )?;
     }
     Ok(())
@@ -2319,6 +2317,47 @@ impl OuterSessionReporter {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OuterKeyboardSync {
+    enabled: bool,
+    current_flags: u8,
+}
+
+impl OuterKeyboardSync {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            current_flags: 0,
+        }
+    }
+
+    fn desired_flags(mode: Option<TerminalKeyboardMode>, ui_captures_input: bool) -> u8 {
+        if ui_captures_input {
+            return 0;
+        }
+        match mode {
+            Some(m) if m.kitty_flags != 0 || m.modify_other_keys > 0 => KITTY_FLAG_DISAMBIGUATE,
+            _ => 0,
+        }
+    }
+
+    fn sync_sequence(
+        &mut self,
+        mode: Option<TerminalKeyboardMode>,
+        ui_captures_input: bool,
+    ) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let target = Self::desired_flags(mode, ui_captures_input);
+        if target == self.current_flags {
+            return None;
+        }
+        self.current_flags = target;
+        Some(format!("\x1b[={target};1u"))
+    }
+}
+
 fn reader_page_step(term_rect: Rect) -> usize {
     let (body_rect, _, _) = reader_body_metrics(term_rect);
     usize::from(body_rect.height).saturating_sub(2).max(1)
@@ -3144,6 +3183,7 @@ fn main() -> Result<()> {
         eink_color,
         eink_interval,
         compact_mode,
+        keyboard_enhancement,
         &mut session_reporter,
     );
 
@@ -5113,6 +5153,7 @@ fn run_app(
     eink_color: bool,
     eink_interval: Duration,
     compact_mode: bool,
+    keyboard_enhancement: bool,
     session_reporter: &mut OuterSessionReporter,
 ) -> Result<()> {
     let mut attached_map: BTreeMap<String, AttachedTerminal> = BTreeMap::new();
@@ -5132,6 +5173,7 @@ fn run_app(
         eink_color,
         eink_interval,
         compact_mode,
+        keyboard_enhancement,
         session_reporter,
         &mut attached_map,
         &mut active_addr,
@@ -5161,10 +5203,12 @@ fn run_app_loop(
     mut eink_color: bool,
     eink_interval: Duration,
     mut compact_mode: bool,
+    keyboard_enhancement: bool,
     session_reporter: &mut OuterSessionReporter,
     attached_map: &mut BTreeMap<String, AttachedTerminal>,
     active_addr: &mut Option<String>,
 ) -> Result<()> {
+    let mut keyboard_sync = OuterKeyboardSync::new(keyboard_enhancement);
     let mut first_frame_drawn = false;
     let mut force_clear = true;
     let mut prefix_active = false;
@@ -5379,6 +5423,19 @@ fn run_app_loop(
         if let Some(osc) = session_reporter.sync_sequence(world.active_terminal_address_ref()) {
             let backend = terminal.backend_mut();
             backend.write_all(osc.as_bytes())?;
+            backend.flush()?;
+        }
+
+        let active_kb_mode = active_addr
+            .as_deref()
+            .and_then(|a| attached_map.get(a))
+            .map(AttachedTerminal::keyboard_mode);
+        if let Some(seq) = keyboard_sync.sync_sequence(
+            active_kb_mode,
+            !matches!(modal, Modal::None) || scrollback_offset > 0,
+        ) {
+            let backend = terminal.backend_mut();
+            backend.write_all(seq.as_bytes())?;
             backend.flush()?;
         }
 
@@ -14586,11 +14643,15 @@ mod tests {
         let mut att = AttachedTerminal::new(1, 80, 24);
         assert_eq!(att.keyboard_mode(), TerminalKeyboardMode::default());
 
-        // Set / Push / Pop Kitty flags and confirm bounded pop
+        // Set / Push / Pop Kitty flags (masked to supported disambiguate flag) and confirm bounded pop
         att.process_vt_bytes(b"\x1b[=1;1u");
         assert_eq!(att.keyboard_mode().kitty_flags, 1);
+        att.process_vt_bytes(b"\x1b[>0u");
+        assert_eq!(att.keyboard_mode().kitty_flags, 0);
+        att.process_vt_bytes(b"\x1b[<1u");
+        assert_eq!(att.keyboard_mode().kitty_flags, 1);
         att.process_vt_bytes(b"\x1b[>5u");
-        assert_eq!(att.keyboard_mode().kitty_flags, 5);
+        assert_eq!(att.keyboard_mode().kitty_flags, 1);
 
         // Alt screen preserves its independent keyboard stack across exit and re-entry
         att.process_vt_bytes(b"\x1b[?1049h");
@@ -14598,11 +14659,11 @@ mod tests {
         att.process_vt_bytes(b"\x1b[>1u");
         assert_eq!(att.keyboard_mode().kitty_flags, 1);
         att.process_vt_bytes(b"\x1b[?1049l");
-        assert_eq!(att.keyboard_mode().kitty_flags, 5);
+        assert_eq!(att.keyboard_mode().kitty_flags, 1);
         att.process_vt_bytes(b"\x1b[?1049h");
         assert_eq!(att.keyboard_mode().kitty_flags, 1);
         att.process_vt_bytes(b"\x1b[?1049l");
-        assert_eq!(att.keyboard_mode().kitty_flags, 5);
+        assert_eq!(att.keyboard_mode().kitty_flags, 1);
 
         // Pop bounded on huge count
         att.process_vt_bytes(b"\x1b[<2147483647u");
@@ -14631,11 +14692,48 @@ mod tests {
         let mut enter = Vec::new();
         write_terminal_enter_sequence_with_keyboard(&mut enter, true).unwrap();
         let enter_s = String::from_utf8(enter).unwrap();
-        assert!(enter_s.contains("\x1b[>5u"));
+        assert!(enter_s.contains("\x1b[>0u"));
 
         let mut leave = Vec::new();
         write_terminal_leave_sequence_with_options(&mut leave, false, false, true).unwrap();
         let leave_s = String::from_utf8(leave).unwrap();
         assert!(leave_s.contains("\x1b[<1u") || leave_s.contains("\x1b[<u"));
+    }
+
+    #[test]
+    fn outer_keyboard_sync_tracks_child_modes_and_ui_capture() {
+        let legacy = TerminalKeyboardMode::default();
+        let kitty = TerminalKeyboardMode {
+            kitty_flags: KITTY_FLAG_DISAMBIGUATE,
+            ..Default::default()
+        };
+        let mok = TerminalKeyboardMode {
+            modify_other_keys: 2,
+            ..Default::default()
+        };
+
+        let mut disabled = OuterKeyboardSync::new(false);
+        assert_eq!(disabled.sync_sequence(Some(kitty), false), None);
+
+        let mut sync = OuterKeyboardSync::new(true);
+        assert_eq!(sync.sync_sequence(None, false), None);
+        assert_eq!(sync.sync_sequence(Some(legacy), false), None);
+        assert_eq!(
+            sync.sync_sequence(Some(kitty), false).as_deref(),
+            Some("\x1b[=1;1u")
+        );
+        assert_eq!(sync.sync_sequence(Some(mok), false), None);
+        assert_eq!(
+            sync.sync_sequence(Some(mok), true).as_deref(),
+            Some("\x1b[=0;1u")
+        );
+        assert_eq!(
+            sync.sync_sequence(Some(mok), false).as_deref(),
+            Some("\x1b[=1;1u")
+        );
+        assert_eq!(
+            sync.sync_sequence(Some(legacy), false).as_deref(),
+            Some("\x1b[=0;1u")
+        );
     }
 }
