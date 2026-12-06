@@ -17,8 +17,8 @@ use crate::compact::{
 };
 use crate::core::{CoreClient, CoreMessage};
 use crate::keys::{
-    encode_key_event, is_prefix_key, match_direct_action, match_prefix_action, prefix_bytes,
-    Action, FileConfig,
+    encode_key_event_with_mode, is_prefix_key, match_direct_action, match_prefix_action,
+    prefix_bytes, Action, FileConfig, TerminalKeyboardMode, KITTY_SUPPORTED_MASK,
 };
 use crate::model::{AgentState, EventDisposition, World};
 use crate::timestamps::{
@@ -44,7 +44,8 @@ use crossterm::{
     cursor::{MoveTo, Show},
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        MouseButton, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
     style::{
@@ -52,8 +53,8 @@ use crossterm::{
         SetForegroundColor, SetUnderlineColor,
     },
     terminal::{
-        disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, Clear, ClearType,
-        EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+        disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, BeginSynchronizedUpdate,
+        Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
     },
 };
 use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal};
@@ -106,7 +107,10 @@ fn should_forward_input_event(ev: &Event) -> bool {
     }
 }
 
-fn write_terminal_enter_sequence<W: Write>(w: &mut W) -> io::Result<()> {
+fn write_terminal_enter_sequence_with_keyboard<W: Write>(
+    w: &mut W,
+    enable_kitty_keyboard: bool,
+) -> io::Result<()> {
     execute!(
         w,
         SetForegroundColor(CrosstermColor::Reset),
@@ -118,17 +122,33 @@ fn write_terminal_enter_sequence<W: Write>(w: &mut W) -> io::Result<()> {
         MoveTo(0, 0),
         EnableMouseCapture,
         EnableBracketedPaste,
-    )
+    )?;
+    if enable_kitty_keyboard {
+        execute!(
+            w,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+    }
+    Ok(())
 }
 
-fn write_terminal_leave_sequence_with_mux<W: Write>(
+#[cfg(test)]
+fn write_terminal_enter_sequence<W: Write>(w: &mut W) -> io::Result<()> {
+    write_terminal_enter_sequence_with_keyboard(w, false)
+}
+
+fn write_terminal_leave_sequence_with_options<W: Write>(
     w: &mut W,
     in_tmux: bool,
     in_screen: bool,
+    pop_kitty_keyboard: bool,
 ) -> io::Result<()> {
+    execute!(w, EndSynchronizedUpdate)?;
+    if pop_kitty_keyboard {
+        execute!(w, PopKeyboardEnhancementFlags)?;
+    }
     execute!(
         w,
-        EndSynchronizedUpdate,
         DisableBracketedPaste,
         DisableMouseCapture,
         SetForegroundColor(CrosstermColor::Reset),
@@ -147,6 +167,15 @@ fn write_terminal_leave_sequence_with_mux<W: Write>(
     let clear_osc = format_herdr_session_clear_osc(in_tmux, in_screen);
     w.write_all(clear_osc.as_bytes())?;
     w.flush()
+}
+
+#[cfg(test)]
+fn write_terminal_leave_sequence_with_mux<W: Write>(
+    w: &mut W,
+    in_tmux: bool,
+    in_screen: bool,
+) -> io::Result<()> {
+    write_terminal_leave_sequence_with_options(w, in_tmux, in_screen, false)
 }
 
 #[cfg(test)]
@@ -170,12 +199,18 @@ fn drain_pending_input_events() {
 struct TerminalCleanupGuard {
     in_tmux: bool,
     in_screen: bool,
+    keyboard_enhancement: bool,
 }
 
 impl Drop for TerminalCleanupGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        let _ = write_terminal_leave_sequence_with_mux(&mut stdout, self.in_tmux, self.in_screen);
+        let _ = write_terminal_leave_sequence_with_options(
+            &mut stdout,
+            self.in_tmux,
+            self.in_screen,
+            self.keyboard_enhancement,
+        );
         drain_pending_input_events();
         let _ = disable_raw_mode();
     }
@@ -598,9 +633,40 @@ struct AttachedTerminal {
     vt_seq: u64,
     cached_viewport_fence: Option<(u64, usize, u16, u16, bool)>,
     compact_prefix_cache: CompactPrefixCache,
+    kitty_main_flags: u8,
+    kitty_main_stack: Vec<u8>,
+    kitty_alt_flags: u8,
+    kitty_alt_stack: Vec<u8>,
+    modify_other_keys: u8,
 }
 
 const VIEWPORT_FENCE_LOOKBACK: usize = 200;
+const MAX_KITTY_STACK_DEPTH: usize = 32;
+
+fn parse_first_usize_param(bytes: &[u8]) -> Option<usize> {
+    let first = bytes.split(|&b| b == b';').next()?;
+    let digits = first.split(|&b| b == b':').next()?;
+    if digits.is_empty() {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse::<usize>().ok()
+}
+
+fn parse_csi_u8_pair(bytes: &[u8]) -> (Option<u8>, Option<u8>) {
+    let mut parts = bytes.split(|&b| b == b';');
+    let parse_part = |part: Option<&[u8]>| -> Option<u8> {
+        let digits = part?.split(|&b| b == b':').next()?;
+        if digits.is_empty() {
+            return None;
+        }
+        std::str::from_utf8(digits)
+            .ok()?
+            .parse::<u32>()
+            .ok()
+            .map(|v| v.min(u8::MAX as u32) as u8)
+    };
+    (parse_part(parts.next()), parse_part(parts.next()))
+}
 
 fn non_zero_u16(v: u16) -> std::num::NonZeroU16 {
     std::num::NonZeroU16::new(v).unwrap_or(std::num::NonZeroU16::MIN)
@@ -659,6 +725,91 @@ impl AttachedTerminal {
             vt_seq: 0,
             cached_viewport_fence: None,
             compact_prefix_cache: CompactPrefixCache::default(),
+            kitty_main_flags: 0,
+            kitty_main_stack: Vec::new(),
+            kitty_alt_flags: 0,
+            kitty_alt_stack: Vec::new(),
+            modify_other_keys: 0,
+        }
+    }
+
+    fn keyboard_mode(&self) -> TerminalKeyboardMode {
+        let alt = self.parser.screen().alternate_screen();
+        TerminalKeyboardMode {
+            app_cursor: self.parser.screen().application_cursor(),
+            kitty_flags: if alt {
+                self.kitty_alt_flags
+            } else {
+                self.kitty_main_flags
+            },
+            modify_other_keys: self.modify_other_keys,
+        }
+    }
+
+    fn reset_keyboard_modes(&mut self) {
+        self.kitty_main_flags = 0;
+        self.kitty_main_stack.clear();
+        self.kitty_alt_flags = 0;
+        self.kitty_alt_stack.clear();
+        self.modify_other_keys = 0;
+    }
+
+    fn reset_alt_kitty_keyboard(&mut self) {
+        self.kitty_alt_flags = 0;
+        self.kitty_alt_stack.clear();
+    }
+
+    fn handle_keyboard_protocol_csi(&mut self, params: &[u8], final_byte: u8) {
+        let Some((&prefix, rest)) = params.split_first() else {
+            return;
+        };
+        let alt = self.parser.screen().alternate_screen();
+        let (active_flags, active_stack) = if alt {
+            (&mut self.kitty_alt_flags, &mut self.kitty_alt_stack)
+        } else {
+            (&mut self.kitty_main_flags, &mut self.kitty_main_stack)
+        };
+        match (prefix, final_byte) {
+            (b'>', b'u') => {
+                if active_stack.len() >= MAX_KITTY_STACK_DEPTH {
+                    active_stack.remove(0);
+                }
+                active_stack.push(*active_flags);
+                *active_flags = parse_csi_u8_pair(rest).0.unwrap_or(0) & KITTY_SUPPORTED_MASK;
+            }
+            (b'<', b'u') => {
+                let count = parse_first_usize_param(rest).unwrap_or(1).max(1);
+                if count > active_stack.len() {
+                    active_stack.clear();
+                    *active_flags = 0;
+                } else {
+                    let mut restored = 0;
+                    for _ in 0..count {
+                        restored = active_stack.pop().unwrap_or(0);
+                    }
+                    *active_flags = restored & KITTY_SUPPORTED_MASK;
+                }
+            }
+            (b'=', b'u') => {
+                let (flags_opt, mode_opt) = parse_csi_u8_pair(rest);
+                let masked = flags_opt.unwrap_or(0) & KITTY_SUPPORTED_MASK;
+                match mode_opt.unwrap_or(1) {
+                    2 => *active_flags |= masked,
+                    3 => *active_flags &= !masked,
+                    _ => *active_flags = masked,
+                }
+            }
+            (b'>', b'm') => {
+                if rest.is_empty() {
+                    self.modify_other_keys = 0;
+                } else {
+                    let (resource_opt, value_opt) = parse_csi_u8_pair(rest);
+                    if resource_opt == Some(4) {
+                        self.modify_other_keys = value_opt.unwrap_or(0).min(2);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -996,6 +1147,7 @@ impl AttachedTerminal {
                                 self.parser.process(&clean[plain_start..i]);
                             }
                             apply_decstr(&mut self.parser);
+                            self.reset_keyboard_modes();
                             self.autowrap = true;
                             self.saved_autowrap = true;
                             self.dropped_wide_at_margin = false;
@@ -1006,6 +1158,19 @@ impl AttachedTerminal {
                         }
 
                         if intermediates.is_empty() {
+                            if params
+                                .first()
+                                .is_some_and(|&b| matches!(b, b'>' | b'<' | b'='))
+                                && matches!(final_byte, b'u' | b'm')
+                            {
+                                if plain_start < i {
+                                    self.parser.process(&clean[plain_start..i]);
+                                }
+                                self.handle_keyboard_protocol_csi(params, final_byte);
+                                i = p + 1;
+                                plain_start = i;
+                                continue;
+                            }
                             if params.starts_with(b"?")
                                 && (final_byte == b'h' || final_byte == b'l')
                             {
@@ -1060,6 +1225,7 @@ impl AttachedTerminal {
                                                     if set && !was_alt {
                                                         self.main_scroll_top = self.scroll_top;
                                                         self.scroll_top = 0;
+                                                        self.reset_alt_kitty_keyboard();
                                                     } else if !set && was_alt {
                                                         self.scroll_top = self.main_scroll_top;
                                                     }
@@ -1084,6 +1250,7 @@ impl AttachedTerminal {
                                                         let c = col.min(cols - 1);
                                                         self.main_scroll_top = self.scroll_top;
                                                         self.scroll_top = 0;
+                                                        self.reset_alt_kitty_keyboard();
                                                         let seq = format!(
                                                             "\x1b[?47h\x1b[{};{}H",
                                                             row + 1,
@@ -1119,6 +1286,7 @@ impl AttachedTerminal {
                                                         self.alt_saved_autowrap = self.autowrap;
                                                         self.main_scroll_top = self.scroll_top;
                                                         self.scroll_top = 0;
+                                                        self.reset_alt_kitty_keyboard();
                                                     } else if !set && was_alt {
                                                         self.autowrap = self.alt_saved_autowrap;
                                                         self.scroll_top = self.main_scroll_top;
@@ -1157,6 +1325,7 @@ impl AttachedTerminal {
                                                     if set && !was_alt {
                                                         self.main_scroll_top = self.scroll_top;
                                                         self.scroll_top = 0;
+                                                        self.reset_alt_kitty_keyboard();
                                                     } else if !set && was_alt {
                                                         self.scroll_top = self.main_scroll_top;
                                                     }
@@ -1170,6 +1339,7 @@ impl AttachedTerminal {
                                                         self.alt_saved_autowrap = self.autowrap;
                                                         self.main_scroll_top = self.scroll_top;
                                                         self.scroll_top = 0;
+                                                        self.reset_alt_kitty_keyboard();
                                                     } else if !set && was_alt {
                                                         self.autowrap = self.alt_saved_autowrap;
                                                         self.scroll_top = self.main_scroll_top;
@@ -1366,6 +1536,7 @@ impl AttachedTerminal {
                                 if plain_start < i {
                                     self.parser.process(&clean[plain_start..i]);
                                 }
+                                self.reset_keyboard_modes();
                                 self.autowrap = true;
                                 self.saved_autowrap = true;
                                 self.alt_saved_autowrap = true;
@@ -2912,10 +3083,16 @@ fn main() -> Result<()> {
     // Setup terminal with an immediate RAII guard so any setup or runtime error
     // restores raw mode, alternate screen, mouse capture, SGR state, and cursor visibility.
     enable_raw_mode()?;
-    let _cleanup_guard = TerminalCleanupGuard { in_tmux, in_screen };
+    let keyboard_enhancement =
+        !in_tmux && !in_screen && supports_keyboard_enhancement().unwrap_or(false);
+    let _cleanup_guard = TerminalCleanupGuard {
+        in_tmux,
+        in_screen,
+        keyboard_enhancement,
+    };
     let mut session_reporter = OuterSessionReporter::new(herdr_session, in_tmux, in_screen);
     let mut stdout = BufWriter::with_capacity(64 * 1024, io::stdout());
-    write_terminal_enter_sequence(&mut stdout)?;
+    write_terminal_enter_sequence_with_keyboard(&mut stdout, keyboard_enhancement)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -2980,8 +3157,13 @@ fn main() -> Result<()> {
     // Disable mouse capture, bracketed paste, and alternate screen BEFORE disabling raw mode
     // so late mouse/terminal packets never echo onto the outer shell prompt.
     input_running.store(false, Ordering::SeqCst);
-    let leave_ok =
-        write_terminal_leave_sequence_with_mux(terminal.backend_mut(), in_tmux, in_screen).is_ok();
+    let leave_ok = write_terminal_leave_sequence_with_options(
+        terminal.backend_mut(),
+        in_tmux,
+        in_screen,
+        keyboard_enhancement,
+    )
+    .is_ok();
     drop(app_rx);
     let _ = input_thread.join();
     drain_pending_input_events();
@@ -8062,8 +8244,7 @@ fn handle_key_event_full_with_timestamps(
 
     // 6. Forward regular keyboard input to the active terminal
     if let Some(att) = attached {
-        let app_cursor = att.parser.screen().application_cursor();
-        let bytes = encode_key_event(&kev, app_cursor);
+        let bytes = encode_key_event_with_mode(&kev, att.keyboard_mode());
         if !bytes.is_empty() {
             core.send_input(att.channel, &bytes);
         }
@@ -14399,5 +14580,56 @@ mod tests {
             Some(&store),
         );
         assert_eq!(count_timestamp_lines(&current_doc), 1);
+    }
+
+    #[test]
+    fn attached_terminal_tracks_kitty_and_modify_other_keys_with_alt_screen_and_resets() {
+        let mut att = AttachedTerminal::new(1, 80, 24);
+        assert_eq!(att.keyboard_mode(), TerminalKeyboardMode::default());
+
+        // Set / Push / Pop Kitty flags and confirm bounded pop
+        att.process_vt_bytes(b"\x1b[=1;1u");
+        assert_eq!(att.keyboard_mode().kitty_flags, 1);
+        att.process_vt_bytes(b"\x1b[>5u");
+        assert_eq!(att.keyboard_mode().kitty_flags, 5);
+
+        // Alt screen clears alt stack on entry and restores main flags on exit
+        att.process_vt_bytes(b"\x1b[?1049h");
+        assert_eq!(att.keyboard_mode().kitty_flags, 0);
+        att.process_vt_bytes(b"\x1b[>1u");
+        assert_eq!(att.keyboard_mode().kitty_flags, 1);
+        att.process_vt_bytes(b"\x1b[?1049l");
+        assert_eq!(att.keyboard_mode().kitty_flags, 5);
+
+        // Pop bounded on huge count
+        att.process_vt_bytes(b"\x1b[<2147483647u");
+        assert_eq!(att.keyboard_mode().kitty_flags, 0);
+
+        // modifyOtherKeys negotiation & resets (CSI > 4 m, CSI > m, DECSTR, RIS)
+        att.process_vt_bytes(b"\x1b[>4;2m");
+        assert_eq!(att.keyboard_mode().modify_other_keys, 2);
+        att.process_vt_bytes(b"\x1b[>4m");
+        assert_eq!(att.keyboard_mode().modify_other_keys, 0);
+        att.process_vt_bytes(b"\x1b[>4;2m\x1b[>m");
+        assert_eq!(att.keyboard_mode().modify_other_keys, 0);
+
+        att.process_vt_bytes(b"\x1b[>5u\x1b[>4;2m\x1b[!p");
+        assert_eq!(att.keyboard_mode(), TerminalKeyboardMode::default());
+
+        att.process_vt_bytes(b"\x1b[>5u\x1b[>4;2m\x1bc");
+        assert_eq!(att.keyboard_mode(), TerminalKeyboardMode::default());
+    }
+
+    #[test]
+    fn write_terminal_enter_and_leave_include_kitty_sequences_when_enabled() {
+        let mut enter = Vec::new();
+        write_terminal_enter_sequence_with_keyboard(&mut enter, true).unwrap();
+        let enter_s = String::from_utf8(enter).unwrap();
+        assert!(enter_s.contains("\x1b[>1u"));
+
+        let mut leave = Vec::new();
+        write_terminal_leave_sequence_with_options(&mut leave, false, false, true).unwrap();
+        let leave_s = String::from_utf8(leave).unwrap();
+        assert!(leave_s.contains("\x1b[<1u") || leave_s.contains("\x1b[<u"));
     }
 }
