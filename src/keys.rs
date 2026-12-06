@@ -1,6 +1,6 @@
 //! Keybinding configuration (compatible with classic `herdr`) and VT key encoder.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventState, KeyModifiers};
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -216,6 +216,43 @@ fn special_key_code(code: KeyCode) -> Option<u16> {
     }
 }
 
+fn kitty_keypad_code(code: KeyCode) -> Option<u32> {
+    match code {
+        KeyCode::Char(c @ '0'..='9') => Some(57399 + (c as u32 - '0' as u32)),
+        KeyCode::Char('.') => Some(57409),
+        KeyCode::Char('/') => Some(57410),
+        KeyCode::Char('*') => Some(57411),
+        KeyCode::Char('-') => Some(57412),
+        KeyCode::Char('+') => Some(57413),
+        KeyCode::Enter => Some(57414),
+        KeyCode::Char('=') => Some(57415),
+        KeyCode::Char(',') => Some(57416),
+        KeyCode::Left => Some(57417),
+        KeyCode::Right => Some(57418),
+        KeyCode::Up => Some(57419),
+        KeyCode::Down => Some(57420),
+        KeyCode::PageUp => Some(57421),
+        KeyCode::PageDown => Some(57422),
+        KeyCode::Home => Some(57423),
+        KeyCode::End => Some(57424),
+        KeyCode::Insert => Some(57425),
+        KeyCode::Delete => Some(57426),
+        KeyCode::KeypadBegin => Some(57427),
+        _ => None,
+    }
+}
+
+fn kitty_extra_functional_code(code: KeyCode) -> Option<u32> {
+    match code {
+        KeyCode::F(n @ 13..=35) => Some(57376 + u32::from(n - 13)),
+        KeyCode::PrintScreen => Some(57361),
+        KeyCode::Pause => Some(57362),
+        KeyCode::Menu => Some(57363),
+        KeyCode::KeypadBegin => Some(57427),
+        _ => None,
+    }
+}
+
 /// Encode a `crossterm` `KeyEvent` into standard xterm/VT bytes for the active PTY.
 #[cfg(test)]
 pub fn encode_key_event(ev: &KeyEvent, app_cursor: bool) -> Vec<u8> {
@@ -228,7 +265,7 @@ pub fn encode_key_event(ev: &KeyEvent, app_cursor: bool) -> Vec<u8> {
     )
 }
 
-/// Encode a `crossterm` `KeyEvent` honoring the child PTY's negotiated Kitty / `modifyOtherKeys` mode.
+/// Encode a `crossterm` `KeyEvent` honoring the child PTY's negotiated Kitty keyboard mode.
 pub fn encode_key_event_with_mode(ev: &KeyEvent, mode: TerminalKeyboardMode) -> Vec<u8> {
     let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
     let alt = ev.modifiers.contains(KeyModifiers::ALT);
@@ -236,6 +273,25 @@ pub fn encode_key_event_with_mode(ev: &KeyEvent, mode: TerminalKeyboardMode) -> 
     let super_mod = ev.modifiers.contains(KeyModifiers::SUPER);
     let xterm_mod = modifier_param(shift, alt, ctrl, super_mod);
     let kitty_disambiguate = (mode.kitty_flags & KITTY_FLAG_DISAMBIGUATE) != 0;
+
+    let encode_kitty_u = |code: u32| -> Vec<u8> {
+        if xterm_mod > 1 {
+            format!("\x1b[{code};{xterm_mod}u").into_bytes()
+        } else {
+            format!("\x1b[{code}u").into_bytes()
+        }
+    };
+
+    if kitty_disambiguate {
+        if ev.state.contains(KeyEventState::KEYPAD) {
+            if let Some(code) = kitty_keypad_code(ev.code) {
+                return encode_kitty_u(code);
+            }
+        }
+        if let Some(code) = kitty_extra_functional_code(ev.code) {
+            return encode_kitty_u(code);
+        }
+    }
 
     let encode_cursor_key = |final_char: char| -> Vec<u8> {
         if xterm_mod > 1 {
@@ -643,5 +699,79 @@ mod tests {
         assert_eq!(prefix_bytes_with_mode("ctrl+b", kitty1), b"\x1b[98;5u");
         assert_eq!(prefix_bytes_with_mode("ctrl+/", legacy), b"\x1f");
         assert_eq!(prefix_bytes_with_mode("ctrl+/", kitty1), b"\x1b[47;5u");
+
+        // Keypad and extended functional keys preserve dedicated Kitty codes under disambiguation
+        let keypad_enter = KeyEvent::new_with_kind_and_state(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Press,
+            KeyEventState::KEYPAD,
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&keypad_enter, kitty1),
+            b"\x1b[57414u"
+        );
+        assert_eq!(encode_key_event_with_mode(&keypad_enter, legacy), b"\r");
+        let shift_keypad_enter = KeyEvent::new_with_kind_and_state(
+            KeyCode::Enter,
+            KeyModifiers::SHIFT,
+            crossterm::event::KeyEventKind::Press,
+            KeyEventState::KEYPAD,
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&shift_keypad_enter, kitty1),
+            b"\x1b[57414;2u"
+        );
+        let keypad_left = KeyEvent::new_with_kind_and_state(
+            KeyCode::Left,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Press,
+            KeyEventState::KEYPAD,
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&keypad_left, kitty1),
+            b"\x1b[57417u"
+        );
+        let ctrl_keypad_left = KeyEvent::new_with_kind_and_state(
+            KeyCode::Left,
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Press,
+            KeyEventState::KEYPAD,
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&ctrl_keypad_left, kitty1),
+            b"\x1b[57417;5u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(KeyCode::KeypadBegin, KeyModifiers::NONE),
+                kitty1,
+            ),
+            b"\x1b[57427u"
+        );
+        let ctrl_keypad_5 = KeyEvent::new_with_kind_and_state(
+            KeyCode::Char('5'),
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Press,
+            KeyEventState::KEYPAD,
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&ctrl_keypad_5, kitty1),
+            b"\x1b[57404;5u"
+        );
+        let ctrl_keypad_slash = KeyEvent::new_with_kind_and_state(
+            KeyCode::Char('/'),
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Press,
+            KeyEventState::KEYPAD,
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&ctrl_keypad_slash, kitty1),
+            b"\x1b[57410;5u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&KeyEvent::new(KeyCode::F(13), KeyModifiers::NONE), kitty1),
+            b"\x1b[57376u"
+        );
     }
 }
