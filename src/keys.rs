@@ -203,34 +203,6 @@ pub fn match_prefix_action(ev: &KeyEvent, prefix_spec: &str) -> Option<Action> {
     }
 }
 
-fn shift_ascii_char(ch: char) -> Option<char> {
-    match ch {
-        'a'..='z' => Some(ch.to_ascii_uppercase()),
-        '1' => Some('!'),
-        '2' => Some('@'),
-        '3' => Some('#'),
-        '4' => Some('$'),
-        '5' => Some('%'),
-        '6' => Some('^'),
-        '7' => Some('&'),
-        '8' => Some('*'),
-        '9' => Some('('),
-        '0' => Some(')'),
-        '-' => Some('_'),
-        '=' => Some('+'),
-        '[' => Some('{'),
-        ']' => Some('}'),
-        '\\' => Some('|'),
-        ';' => Some(':'),
-        '\'' => Some('"'),
-        ',' => Some('<'),
-        '.' => Some('>'),
-        '/' => Some('?'),
-        '`' => Some('~'),
-        _ => None,
-    }
-}
-
 fn modifier_param(shift: bool, alt: bool, ctrl: bool, super_mod: bool) -> u8 {
     1 + u8::from(shift) + (u8::from(alt) * 2) + (u8::from(ctrl) * 4) + (u8::from(super_mod) * 8)
 }
@@ -393,7 +365,7 @@ pub fn encode_key_event_with_mode(ev: &KeyEvent, mode: TerminalKeyboardMode) -> 
             let (base, effective_shift, shifted) = if c.is_ascii_uppercase() {
                 (c.to_ascii_lowercase(), true, Some(c))
             } else {
-                (c, shift, if shift { shift_ascii_char(c) } else { None })
+                (c, shift, None)
             };
             let effective_mod = modifier_param(effective_shift, alt, ctrl, super_mod);
             if kitty_alt_keys {
@@ -609,6 +581,7 @@ mod tests {
             ),
             b"\x1b[54;6u"
         );
+        // Omit alternate key for shifted digits/punctuation rather than guessing from a US layout table
         assert_eq!(
             encode_key_event_with_mode(
                 &KeyEvent::new(
@@ -617,7 +590,28 @@ mod tests {
                 ),
                 kitty5,
             ),
-            b"\x1b[54:94;6u"
+            b"\x1b[54;6u"
+        );
+        // Preserve genuinely reported shifted uppercase letter as alternate key when Kitty flag 4 is active
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(
+                    KeyCode::Char('A'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                kitty5,
+            ),
+            b"\x1b[97:65;6u"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(
+                    KeyCode::Char('A'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                kitty1,
+            ),
+            b"\x1b[97;6u"
         );
         // Non-US layout unshifted punctuation (e.g. AZERTY '&' with Ctrl+Shift) preserves code point 38
         assert_eq!(
