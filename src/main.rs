@@ -18,7 +18,7 @@ use crate::compact::{
 use crate::core::{CoreClient, CoreMessage};
 use crate::keys::{
     encode_key_event_with_mode, is_prefix_key, match_direct_action, match_prefix_action,
-    prefix_bytes, Action, FileConfig, TerminalKeyboardMode, KITTY_SUPPORTED_MASK,
+    prefix_bytes_with_mode, Action, FileConfig, TerminalKeyboardMode, KITTY_SUPPORTED_MASK,
 };
 use crate::model::{AgentState, EventDisposition, World};
 use crate::timestamps::{
@@ -126,7 +126,10 @@ fn write_terminal_enter_sequence_with_keyboard<W: Write>(
     if enable_kitty_keyboard {
         execute!(
             w,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS,
+            )
         )?;
     }
     Ok(())
@@ -754,11 +757,6 @@ impl AttachedTerminal {
         self.modify_other_keys = 0;
     }
 
-    fn reset_alt_kitty_keyboard(&mut self) {
-        self.kitty_alt_flags = 0;
-        self.kitty_alt_stack.clear();
-    }
-
     fn handle_keyboard_protocol_csi(&mut self, params: &[u8], final_byte: u8) {
         let Some((&prefix, rest)) = params.split_first() else {
             return;
@@ -1225,7 +1223,6 @@ impl AttachedTerminal {
                                                     if set && !was_alt {
                                                         self.main_scroll_top = self.scroll_top;
                                                         self.scroll_top = 0;
-                                                        self.reset_alt_kitty_keyboard();
                                                     } else if !set && was_alt {
                                                         self.scroll_top = self.main_scroll_top;
                                                     }
@@ -1250,7 +1247,6 @@ impl AttachedTerminal {
                                                         let c = col.min(cols - 1);
                                                         self.main_scroll_top = self.scroll_top;
                                                         self.scroll_top = 0;
-                                                        self.reset_alt_kitty_keyboard();
                                                         let seq = format!(
                                                             "\x1b[?47h\x1b[{};{}H",
                                                             row + 1,
@@ -1286,7 +1282,6 @@ impl AttachedTerminal {
                                                         self.alt_saved_autowrap = self.autowrap;
                                                         self.main_scroll_top = self.scroll_top;
                                                         self.scroll_top = 0;
-                                                        self.reset_alt_kitty_keyboard();
                                                     } else if !set && was_alt {
                                                         self.autowrap = self.alt_saved_autowrap;
                                                         self.scroll_top = self.main_scroll_top;
@@ -1325,7 +1320,6 @@ impl AttachedTerminal {
                                                     if set && !was_alt {
                                                         self.main_scroll_top = self.scroll_top;
                                                         self.scroll_top = 0;
-                                                        self.reset_alt_kitty_keyboard();
                                                     } else if !set && was_alt {
                                                         self.scroll_top = self.main_scroll_top;
                                                     }
@@ -1339,7 +1333,6 @@ impl AttachedTerminal {
                                                         self.alt_saved_autowrap = self.autowrap;
                                                         self.main_scroll_top = self.scroll_top;
                                                         self.scroll_top = 0;
-                                                        self.reset_alt_kitty_keyboard();
                                                     } else if !set && was_alt {
                                                         self.autowrap = self.alt_saved_autowrap;
                                                         self.scroll_top = self.main_scroll_top;
@@ -3682,7 +3675,7 @@ fn execute_action_full_with_timestamps(
         Action::Detach => return Ok(true),
         Action::SendPrefix => {
             if let Some(att) = attached {
-                let bytes = prefix_bytes(prefix_spec);
+                let bytes = prefix_bytes_with_mode(prefix_spec, att.keyboard_mode());
                 core.send_input(att.channel, &bytes);
             }
         }
@@ -5981,7 +5974,10 @@ fn run_app_loop(
                                             if prefix_active {
                                                 prefix_active = false;
                                                 if let Some(att) = active_att {
-                                                    let bytes = prefix_bytes(prefix_spec);
+                                                    let bytes = prefix_bytes_with_mode(
+                                                        prefix_spec,
+                                                        att.keyboard_mode(),
+                                                    );
                                                     core.send_input(att.channel, &bytes);
                                                 }
                                             } else {
@@ -6357,7 +6353,10 @@ fn run_app_loop(
                                                 if prefix_active {
                                                     prefix_active = false;
                                                     if let Some(att) = active_att {
-                                                        let bytes = prefix_bytes(prefix_spec);
+                                                        let bytes = prefix_bytes_with_mode(
+                                                            prefix_spec,
+                                                            att.keyboard_mode(),
+                                                        );
                                                         core.send_input(att.channel, &bytes);
                                                     }
                                                 } else {
@@ -14593,10 +14592,14 @@ mod tests {
         att.process_vt_bytes(b"\x1b[>5u");
         assert_eq!(att.keyboard_mode().kitty_flags, 5);
 
-        // Alt screen clears alt stack on entry and restores main flags on exit
+        // Alt screen preserves its independent keyboard stack across exit and re-entry
         att.process_vt_bytes(b"\x1b[?1049h");
         assert_eq!(att.keyboard_mode().kitty_flags, 0);
         att.process_vt_bytes(b"\x1b[>1u");
+        assert_eq!(att.keyboard_mode().kitty_flags, 1);
+        att.process_vt_bytes(b"\x1b[?1049l");
+        assert_eq!(att.keyboard_mode().kitty_flags, 5);
+        att.process_vt_bytes(b"\x1b[?1049h");
         assert_eq!(att.keyboard_mode().kitty_flags, 1);
         att.process_vt_bytes(b"\x1b[?1049l");
         assert_eq!(att.keyboard_mode().kitty_flags, 5);
@@ -14615,6 +14618,9 @@ mod tests {
 
         att.process_vt_bytes(b"\x1b[>5u\x1b[>4;2m\x1b[!p");
         assert_eq!(att.keyboard_mode(), TerminalKeyboardMode::default());
+        att.process_vt_bytes(b"\x1b[?1049h");
+        assert_eq!(att.keyboard_mode().kitty_flags, 0);
+        att.process_vt_bytes(b"\x1b[?1049l");
 
         att.process_vt_bytes(b"\x1b[>5u\x1b[>4;2m\x1bc");
         assert_eq!(att.keyboard_mode(), TerminalKeyboardMode::default());
@@ -14625,7 +14631,7 @@ mod tests {
         let mut enter = Vec::new();
         write_terminal_enter_sequence_with_keyboard(&mut enter, true).unwrap();
         let enter_s = String::from_utf8(enter).unwrap();
-        assert!(enter_s.contains("\x1b[>1u"));
+        assert!(enter_s.contains("\x1b[>5u"));
 
         let mut leave = Vec::new();
         write_terminal_leave_sequence_with_options(&mut leave, false, false, true).unwrap();
