@@ -203,33 +203,6 @@ pub fn match_prefix_action(ev: &KeyEvent, prefix_spec: &str) -> Option<Action> {
     }
 }
 
-fn unshifted_ascii_base(ch: char) -> char {
-    match ch {
-        '!' => '1',
-        '@' => '2',
-        '#' => '3',
-        '$' => '4',
-        '%' => '5',
-        '^' => '6',
-        '&' => '7',
-        '*' => '8',
-        '(' => '9',
-        ')' => '0',
-        '_' => '-',
-        '+' => '=',
-        '{' => '[',
-        '}' => ']',
-        '|' => '\\',
-        ':' => ';',
-        '"' => '\'',
-        '<' => ',',
-        '>' => '.',
-        '?' => '/',
-        '~' => '`',
-        _ => ch.to_ascii_lowercase(),
-    }
-}
-
 fn shift_ascii_char(ch: char) -> Option<char> {
     match ch {
         'a'..='z' => Some(ch.to_ascii_uppercase()),
@@ -325,6 +298,9 @@ pub fn encode_key_event_with_mode(ev: &KeyEvent, mode: TerminalKeyboardMode) -> 
         KeyCode::PageUp => return encode_tilde_key(5),
         KeyCode::PageDown => return encode_tilde_key(6),
         KeyCode::F(n) => {
+            if kitty_disambiguate && n == 3 {
+                return encode_tilde_key(13);
+            }
             let ss3_char = match n {
                 1 => Some('P'),
                 2 => Some('Q'),
@@ -414,18 +390,10 @@ pub fn encode_key_event_with_mode(ev: &KeyEvent, mode: TerminalKeyboardMode) -> 
     if let KeyCode::Char(c) = ev.code {
         let has_non_shift = ctrl || alt || super_mod;
         if kitty_disambiguate && has_non_shift {
-            let (base, effective_shift, shifted) = if shift {
-                let base = unshifted_ascii_base(c);
-                let shifted_ch = if c != base {
-                    Some(c)
-                } else {
-                    shift_ascii_char(base)
-                };
-                (base, true, shifted_ch)
-            } else if c.is_ascii_uppercase() {
+            let (base, effective_shift, shifted) = if c.is_ascii_uppercase() {
                 (c.to_ascii_lowercase(), true, Some(c))
             } else {
-                (c, false, None)
+                (c, shift, if shift { shift_ascii_char(c) } else { None })
             };
             let effective_mod = modifier_param(effective_shift, alt, ctrl, super_mod);
             if kitty_alt_keys {
@@ -436,9 +404,17 @@ pub fn encode_key_event_with_mode(ev: &KeyEvent, mode: TerminalKeyboardMode) -> 
             }
             return format!("\x1b[{};{}u", base as u32, effective_mod).into_bytes();
         }
-        let ctrl_letter_only = ctrl && !alt && !shift && !super_mod && c.is_ascii_lowercase();
+        let ctrl_legacy_mok1_exempt = ctrl
+            && !alt
+            && !shift
+            && !super_mod
+            && (c.is_ascii_lowercase()
+                || matches!(
+                    c,
+                    ' ' | '@' | '[' | '\\' | ']' | '^' | '_' | '2' | '3' | '4' | '5' | '6' | '8'
+                ));
         let mok_applies = (mok >= 2 && (shift || has_non_shift))
-            || (mok == 1 && has_non_shift && !ctrl_letter_only);
+            || (mok == 1 && has_non_shift && !ctrl_legacy_mok1_exempt);
         if !kitty_disambiguate && mok_applies {
             return format!("\x1b[27;{};{}~", xterm_mod, c as u32).into_bytes();
         }
@@ -626,7 +602,7 @@ mod tests {
         assert_eq!(
             encode_key_event_with_mode(
                 &KeyEvent::new(
-                    KeyCode::Char('^'),
+                    KeyCode::Char('6'),
                     KeyModifiers::CONTROL | KeyModifiers::SHIFT
                 ),
                 kitty1,
@@ -636,12 +612,23 @@ mod tests {
         assert_eq!(
             encode_key_event_with_mode(
                 &KeyEvent::new(
-                    KeyCode::Char('^'),
+                    KeyCode::Char('6'),
                     KeyModifiers::CONTROL | KeyModifiers::SHIFT
                 ),
                 kitty5,
             ),
             b"\x1b[54:94;6u"
+        );
+        // Non-US layout unshifted punctuation (e.g. AZERTY '&' with Ctrl+Shift) preserves code point 38
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(
+                    KeyCode::Char('&'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                kitty5,
+            ),
+            b"\x1b[38;6u"
         );
         assert_eq!(
             encode_key_event_with_mode(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), kitty1),
@@ -662,6 +649,14 @@ mod tests {
         assert_eq!(
             encode_key_event_with_mode(&KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), kitty1),
             b"\x1b[P"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE), kitty1),
+            b"\x1b[13~"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(&KeyEvent::new(KeyCode::F(3), KeyModifiers::SHIFT), kitty1),
+            b"\x1b[13;2~"
         );
 
         let mok2 = TerminalKeyboardMode {
@@ -699,6 +694,27 @@ mod tests {
         assert_eq!(
             encode_key_event_with_mode(&KeyEvent::new(KeyCode::Tab, KeyModifiers::ALT), mok1),
             b"\x1b[27;3;9~"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+                mok1,
+            ),
+            b"\x00"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(KeyCode::Char('3'), KeyModifiers::CONTROL),
+                mok1,
+            ),
+            b"\x1b"
+        );
+        assert_eq!(
+            encode_key_event_with_mode(
+                &KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL),
+                mok1,
+            ),
+            b"\x1b[27;5;47~"
         );
         assert_eq!(
             encode_key_event_with_mode(
