@@ -23,7 +23,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: u32 = 1;
-const BRIDGE_MARKER: &str = "agy-bridge ingest";
 
 /// Maximum age for per-terminal / per-conversation snapshots (6 hours).
 pub const BRIDGE_SESSION_MAX_AGE_SECS: u64 = 6 * 3_600;
@@ -510,28 +509,22 @@ fn short_bucket_id(id: &str) -> String {
     }
 }
 
-fn quota_buckets_are_fresh(
+fn fresh_quota_buckets(
     buckets: &[AgyBridgeQuotaBucket],
     updated_at: u64,
     now_secs: u64,
-) -> bool {
-    if buckets.is_empty() {
-        return false;
+) -> Vec<AgyBridgeQuotaBucket> {
+    if buckets.is_empty() || now_secs.saturating_sub(updated_at) > BRIDGE_QUOTA_MAX_AGE_SECS {
+        return Vec::new();
     }
-    if now_secs.saturating_sub(updated_at) > BRIDGE_QUOTA_MAX_AGE_SECS {
-        return false;
-    }
-    let has_reset = buckets.iter().any(|b| b.reset_at.is_some());
-    if has_reset {
-        let all_expired = buckets.iter().all(|b| {
-            b.reset_at
+    buckets
+        .iter()
+        .filter(|b| {
+            !b.reset_at
                 .is_some_and(|r| now_secs > r.saturating_add(QUOTA_RESET_GRACE_SECS))
-        });
-        if all_expired {
-            return false;
-        }
-    }
-    true
+        })
+        .cloned()
+        .collect()
 }
 
 fn buckets_to_quota_metrics(buckets: &[AgyBridgeQuotaBucket], now_secs: u64) -> Vec<QuotaMetric> {
@@ -633,6 +626,7 @@ pub fn read_antigravity_bridge_state(
     }
 
     let mut result = BridgeReadResult::default();
+    let mut best_quota: Option<(u64, Vec<QuotaMetric>)> = None;
 
     if let Some(snap) = matched {
         result.session_matched = true;
@@ -641,30 +635,119 @@ pub fn read_antigravity_bridge_state(
             tokens: c.tokens,
             window: c.window,
         });
-        if quota_buckets_are_fresh(&snap.quota, snap.updated_at, now_secs) {
-            let metrics = buckets_to_quota_metrics(&snap.quota, now_secs);
-            if !metrics.is_empty() {
-                result.metrics = Some(metrics);
-            }
+        let fresh = fresh_quota_buckets(&snap.quota, snap.updated_at, now_secs);
+        let metrics = buckets_to_quota_metrics(&fresh, now_secs);
+        if !metrics.is_empty() {
+            best_quota = Some((snap.updated_at, metrics));
         }
     }
 
-    if result.metrics.is_none() {
-        if let Some(qf) = read_quota_file(&quota_snapshot_path(cache_dir)) {
-            if quota_buckets_are_fresh(&qf.quota, qf.updated_at, now_secs) {
-                let metrics = buckets_to_quota_metrics(&qf.quota, now_secs);
-                if !metrics.is_empty() {
-                    result.metrics = Some(metrics);
-                }
-            }
+    if let Some(qf) = read_quota_file(&quota_snapshot_path(cache_dir)) {
+        let fresh = fresh_quota_buckets(&qf.quota, qf.updated_at, now_secs);
+        let metrics = buckets_to_quota_metrics(&fresh, now_secs);
+        if !metrics.is_empty()
+            && best_quota
+                .as_ref()
+                .is_none_or(|(ts, _)| qf.updated_at >= *ts)
+        {
+            best_quota = Some((qf.updated_at, metrics));
         }
     }
 
+    result.metrics = best_quota.map(|(_, m)| m);
     result
 }
 
+fn split_standalone_shell_words(cmd: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\') {
+                            chars.next();
+                            current.push(next);
+                        } else {
+                            current.push('\\');
+                        }
+                    } else {
+                        current.push('\\');
+                    }
+                }
+                '$' | '`' => return None,
+                _ => current.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => {
+                if let Some(&next) = chars.peek() {
+                    if next.is_whitespace() || matches!(next, '\'' | '"' | '\\') {
+                        chars.next();
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                    }
+                } else {
+                    current.push('\\');
+                }
+            }
+            ';' | '&' | '|' | '\n' | '\r' | '`' | '$' | '>' | '<' | '(' | ')' => return None,
+            c if c.is_whitespace() => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+
+    if in_single || in_double {
+        return None;
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    Some(words)
+}
+
 fn is_managed_command(cmd: &str) -> bool {
-    cmd.contains(BRIDGE_MARKER)
+    let Some(words) = split_standalone_shell_words(cmd.trim()) else {
+        return false;
+    };
+    let is_valid_args = match words.as_slice() {
+        [_, sub, action] => sub == "agy-bridge" && action == "ingest",
+        [_, sub, action, flag] => sub == "agy-bridge" && action == "ingest" && flag == "--quiet",
+        _ => false,
+    };
+    if !is_valid_args {
+        return false;
+    }
+    let Some(bin_name) = words[0]
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    bin_name == "hct" || bin_name.eq_ignore_ascii_case("hct.exe")
 }
 
 fn command_in_path(bin_name: &str) -> bool {
@@ -961,12 +1044,13 @@ pub fn run_status() -> Result<()> {
         let now = now_unix_secs();
         if let Some(qf) = read_quota_file(&quota_snapshot_path(&cache_dir)) {
             let age = now.saturating_sub(qf.updated_at);
-            let fresh = quota_buckets_are_fresh(&qf.quota, qf.updated_at, now);
+            let fresh_count = fresh_quota_buckets(&qf.quota, qf.updated_at, now).len();
             println!(
-                "Quota snapshot: {} bucket(s), updated {}s ago ({})",
+                "Quota snapshot: {}/{} fresh bucket(s), updated {}s ago ({})",
+                fresh_count,
                 qf.quota.len(),
                 age,
-                if fresh { "fresh" } else { "stale" }
+                if fresh_count > 0 { "fresh" } else { "stale" }
             );
         } else {
             println!("Quota snapshot: none yet (start or interact with `agy` to populate)");
@@ -1244,5 +1328,103 @@ mod tests {
         assert_eq!(metrics.len(), 2);
         assert_eq!(metrics[0].window_label, "claude-weekly");
         assert_eq!(metrics[1].window_label, "weekly");
+    }
+
+    #[test]
+    fn prefers_newer_account_wide_quota_over_older_tab_quota() {
+        let dir = temp_test_dir("newest-quota");
+        let t0 = 1_780_000_000;
+
+        let tab1_payload = r#"{
+            "conversation_id": "conv-1",
+            "context_window": { "context_window_size": 1000000, "used_percentage": 15.0 },
+            "quota": { "gemini-weekly": { "remaining_fraction": 0.80, "reset_in_seconds": 7200 } }
+        }"#;
+        let tab2_payload = r#"{
+            "conversation_id": "conv-2",
+            "context_window": { "context_window_size": 1000000, "used_percentage": 60.0 },
+            "quota": { "gemini-weekly": { "remaining_fraction": 0.20, "reset_in_seconds": 7170 } }
+        }"#;
+
+        let (s1, _) = parse_agy_payload(tab1_payload, t0).unwrap();
+        let (s2, _) = parse_agy_payload(tab2_payload, t0 + 30).unwrap();
+        write_ingested_snapshot(&dir, "default", Some("t1"), &s1).unwrap();
+        write_ingested_snapshot(&dir, "default", Some("t2"), &s2).unwrap();
+
+        let h1 = AgySessionHint {
+            session_scope: Some("default".to_string()),
+            terminal_id: Some("t1".to_string()),
+            ..Default::default()
+        };
+        let r1 = read_antigravity_bridge_state(&dir, t0 + 35, Some(&h1));
+        assert!(r1.session_matched);
+        // Tab 1 retains its own context...
+        assert_eq!(
+            r1.context,
+            Some(ContextUsage {
+                tokens: 150_000,
+                window: Some(1_000_000)
+            })
+        );
+        // ...while reflecting Tab 2's newer 20% account-wide quota.
+        let m1 = r1.metrics.expect("newer account quota");
+        assert_eq!(m1.len(), 1);
+        assert!((m1[0].remaining_percent - 20.0).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excludes_expired_quota_buckets_independently() {
+        let dir = temp_test_dir("per-bucket-expiry");
+        let t0 = 1_780_000_000;
+
+        let payload = r#"{
+            "conversation_id": "conv-mixed",
+            "context_window": { "context_window_size": 1000000, "used_percentage": 10.0 },
+            "quota": {
+                "gemini-5h": { "remaining_fraction": 0.0, "reset_in_seconds": 60 },
+                "gemini-weekly": { "remaining_fraction": 0.75, "reset_in_seconds": 86400 }
+            }
+        }"#;
+        let (snap, _) = parse_agy_payload(payload, t0).unwrap();
+        write_ingested_snapshot(&dir, "default", Some("t7"), &snap).unwrap();
+
+        let hint = AgySessionHint {
+            session_scope: Some("default".to_string()),
+            terminal_id: Some("t7".to_string()),
+            ..Default::default()
+        };
+        // After 5h bucket reset + grace period, 5h is dropped while 7d remains visible
+        let res = read_antigravity_bridge_state(&dir, t0 + 125, Some(&hint));
+        let metrics = res.metrics.expect("non-expired weekly bucket");
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].window_label, "7d");
+        assert!((metrics[0].remaining_percent - 75.0).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_command_recognizes_only_standalone_bridge_invocations() {
+        assert!(is_managed_command("hct agy-bridge ingest"));
+        assert!(is_managed_command("hct agy-bridge ingest --quiet"));
+        assert!(is_managed_command("/usr/local/bin/hct agy-bridge ingest"));
+        assert!(is_managed_command(
+            "'/opt/my tools/hct' agy-bridge ingest --quiet"
+        ));
+        assert!(is_managed_command(r"C:\bin\hct.exe agy-bridge ingest"));
+
+        assert!(!is_managed_command(
+            "hct agy-bridge ingest --quiet; printf 'Custom title'"
+        ));
+        assert!(!is_managed_command(
+            "hct agy-bridge ingest --quiet && echo ok"
+        ));
+        assert!(!is_managed_command(
+            "tee /tmp/x | hct agy-bridge ingest --quiet"
+        ));
+        assert!(!is_managed_command("my-wrapper agy-bridge ingest"));
+        assert!(!is_managed_command("hct agy-bridge ingest --extra"));
     }
 }
