@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.0](https://github.com/xxb/herdr-tui/compare/v0.23.0...v0.24.0) (2026-12-08)
+
+
+### Features
+
+* **config:** persist bottom bar toggle (^b u) to config.toml ([#151](https://github.com/xxb/herdr-tui/issues/151)) ([a849498](https://github.com/xxb/herdr-tui/commit/a849498f124268e956b7ba4f1de106872e342a50))
+
 ## [0.23.0](https://github.com/xxb/herdr-tui/compare/v0.22.0...v0.23.0) (2026-12-08)
 
 
