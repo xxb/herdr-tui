@@ -1,3 +1,4 @@
+mod agy_bridge;
 mod compact;
 mod core;
 mod keys;
@@ -40,7 +41,7 @@ use crate::ui::{
 use crate::ui::{capture_eink_screen_snapshot, capture_eink_screen_snapshot_with_color_and_fence};
 use crate::usage::UsageTracker;
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use crossterm::{
     cursor::{MoveTo, Show},
     event::{
@@ -279,6 +280,39 @@ struct Cli {
     /// Disable compact process mode (overrides `ui.compact = true` or `HCT_COMPACT`)
     #[arg(long, conflicts_with = "compact")]
     no_compact: bool,
+
+    #[command(subcommand)]
+    command: Option<CliCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum CliCommand {
+    /// Opt-in Antigravity CLI official title/statusLine snapshot bridge for accurate quota & context
+    AgyBridge {
+        #[command(subcommand)]
+        action: AgyBridgeCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AgyBridgeCommand {
+    /// Ingest Antigravity CLI title/statusLine JSON from stdin into local non-PII cache snapshots
+    #[command(hide = true)]
+    Ingest {
+        /// Suppress plain-text window title output on stdout (for chaining inside custom scripts)
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// Register `hct agy-bridge ingest` as Antigravity's `title` hook (leaves `statusLine` untouched)
+    Install {
+        /// Overwrite an existing custom Antigravity `title` command
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove the hct-managed Antigravity `title` hook
+    Uninstall,
+    /// Show Antigravity bridge installation state and local snapshot freshness
+    Status,
 }
 
 fn resolve_compact_mode<F>(
@@ -3043,6 +3077,19 @@ fn paste_text_into_app(
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(cmd) = cli.command {
+        match cmd {
+            CliCommand::AgyBridge { action } => match action {
+                AgyBridgeCommand::Ingest { quiet } => {
+                    agy_bridge::run_ingest(quiet);
+                    return Ok(());
+                }
+                AgyBridgeCommand::Install { force } => return agy_bridge::run_install(force),
+                AgyBridgeCommand::Uninstall => return agy_bridge::run_uninstall(),
+                AgyBridgeCommand::Status => return agy_bridge::run_status(),
+            },
+        }
+    }
     let file_cfg = FileConfig::load();
     let allow_nested = resolve_allow_nested(
         cli.allow_nested,
@@ -3105,6 +3152,7 @@ fn main() -> Result<()> {
         in_screen,
         keyboard_enhancement,
     };
+    let tracker_session = herdr_session.clone();
     let mut session_reporter = OuterSessionReporter::new(herdr_session, in_tmux, in_screen);
     let mut stdout = BufWriter::with_capacity(64 * 1024, io::stdout());
     write_terminal_enter_sequence_with_keyboard(&mut stdout, keyboard_enhancement)?;
@@ -3125,9 +3173,13 @@ fn main() -> Result<()> {
     };
 
     let quota_tx = app_tx.clone();
-    let usage_tracker = UsageTracker::new_with_waker(file_cfg.quota.clone(), move || {
-        let _ = quota_tx.send(AppEvent::QuotaUpdated);
-    });
+    let usage_tracker = UsageTracker::new_with_waker_and_session(
+        file_cfg.quota.clone(),
+        tracker_session,
+        move || {
+            let _ = quota_tx.send(AppEvent::QuotaUpdated);
+        },
+    );
 
     let input_running = Arc::new(AtomicBool::new(true));
     let input_flag = Arc::clone(&input_running);

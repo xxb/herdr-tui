@@ -87,6 +87,8 @@ pub struct AgentQuota {
 pub struct AgySessionHint {
     pub conversation_id: Option<String>,
     pub pinned_session_id: Option<String>,
+    pub terminal_id: Option<String>,
+    pub session_scope: Option<String>,
     pub cwd: Option<String>,
     pub title: Option<String>,
     pub status_secs: Option<u64>,
@@ -204,6 +206,7 @@ pub struct UsageTracker {
     state: Arc<Mutex<TrackerState>>,
     revision: Arc<AtomicU64>,
     req_tx: SyncSender<QuotaRequest>,
+    session_scope: String,
 }
 
 impl UsageTracker {
@@ -216,12 +219,30 @@ impl UsageTracker {
     where
         F: Fn() + Send + 'static,
     {
-        Self::new_with_collector(
+        Self::new_with_waker_and_session(cfg, None, waker)
+    }
+
+    pub fn new_with_waker_and_session<F>(
+        cfg: QuotaFileConfig,
+        session_scope: Option<String>,
+        waker: F,
+    ) -> Self
+    where
+        F: Fn() + Send + 'static,
+    {
+        let mut tracker = Self::new_with_collector(
             move |kind, agy_hint, claude_cache, agy_cache| {
                 collect_quota_for_agent(kind, agy_hint, &cfg, claude_cache, agy_cache)
             },
             waker,
-        )
+        );
+        if let Some(scope) = session_scope
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            tracker.session_scope = scope;
+        }
+        tracker
     }
 
     fn new_with_collector<C, F>(mut collector: C, waker: F) -> Self
@@ -382,6 +403,7 @@ impl UsageTracker {
             state,
             revision,
             req_tx,
+            session_scope: "default".to_string(),
         }
     }
 
@@ -443,6 +465,8 @@ impl UsageTracker {
         };
         let cache_key = (kind, Some(info.address.clone()));
         let mut agy_hint = extract_session_hint(kind, info);
+        agy_hint.terminal_id = Some(info.address.clone());
+        agy_hint.session_scope = Some(self.session_scope.clone());
         let cwd_path = agy_hint.cwd.as_deref().map(canonicalize_or_normalize_path);
         let had_explicit_id = agy_hint.conversation_id.is_some();
         let was_settled = agy_hint.status_secs.is_some();
@@ -590,6 +614,8 @@ fn extract_session_hint(kind: AgentKind, info: &TerminalInfo) -> AgySessionHint 
     AgySessionHint {
         conversation_id,
         pinned_session_id: None,
+        terminal_id: None,
+        session_scope: None,
         cwd,
         title,
         status_secs,
@@ -2753,35 +2779,73 @@ pub fn collect_antigravity_metrics_from_brain_dir_cached(
     .0
 }
 
+fn collect_antigravity_metrics_and_context_with_dirs(
+    agy_root: Option<&Path>,
+    bridge_cache_dir: Option<&Path>,
+    now_secs: u64,
+    utc_offset_secs: i64,
+    hint: Option<&AgySessionHint>,
+    cache: &mut AgyFileCache,
+) -> (Vec<QuotaMetric>, Option<ContextUsage>, Option<String>) {
+    let bridge = bridge_cache_dir
+        .map(|dir| crate::agy_bridge::read_antigravity_bridge_state(dir, now_secs, hint))
+        .unwrap_or_default();
+
+    if let (Some(bridge_metrics), true) = (bridge.metrics.clone(), bridge.session_matched) {
+        return (bridge_metrics, bridge.context, bridge.conversation_id);
+    }
+
+    let (fallback_metrics, fallback_context, fallback_sid) = match agy_root {
+        Some(root) => {
+            let brain_dir = root.join("brain");
+            if brain_dir.is_dir() {
+                let resolved = hint
+                    .map(|h| resolve_antigravity_session_with_root(root, h))
+                    .unwrap_or_default();
+                let context_root = (!resolved.context_ambiguous)
+                    .then_some(resolved.root_id.as_deref())
+                    .flatten();
+                let (metrics, context) =
+                    collect_antigravity_metrics_and_context_from_brain_dir_cached(
+                        &brain_dir,
+                        now_secs,
+                        utc_offset_secs,
+                        context_root,
+                        &resolved.all_ids,
+                        cache,
+                    );
+                (metrics, context, context_root.map(str::to_string))
+            } else {
+                (Vec::new(), None, None)
+            }
+        }
+        None => (Vec::new(), None, None),
+    };
+
+    let metrics = bridge.metrics.unwrap_or(fallback_metrics);
+    let (context, resolved_sid) = if bridge.session_matched {
+        (bridge.context, bridge.conversation_id)
+    } else {
+        (fallback_context, fallback_sid)
+    };
+    (metrics, context, resolved_sid)
+}
+
 fn collect_antigravity_metrics_and_context(
     now_secs: u64,
     hint: Option<&AgySessionHint>,
     cache: &mut AgyFileCache,
 ) -> (Vec<QuotaMetric>, Option<ContextUsage>, Option<String>) {
-    let Some(home) = home_dir() else {
-        return (Vec::new(), None, None);
-    };
-    let agy_root = home.join(".gemini/antigravity-cli");
-    let brain_dir = agy_root.join("brain");
-    if !brain_dir.is_dir() {
-        return (Vec::new(), None, None);
-    }
-    let resolved = hint
-        .map(|h| resolve_antigravity_session_with_root(&agy_root, h))
-        .unwrap_or_default();
-    let context_root = (!resolved.context_ambiguous)
-        .then_some(resolved.root_id.as_deref())
-        .flatten();
-    let (metrics, context) = collect_antigravity_metrics_and_context_from_brain_dir_cached(
-        &brain_dir,
+    let agy_root = home_dir().map(|h| h.join(".gemini/antigravity-cli"));
+    let bridge_dir = crate::agy_bridge::default_bridge_cache_dir();
+    collect_antigravity_metrics_and_context_with_dirs(
+        agy_root.as_deref(),
+        bridge_dir.as_deref(),
         now_secs,
         local_utc_offset_secs(),
-        context_root,
-        &resolved.all_ids,
+        hint,
         cache,
-    );
-    let resolved_sid = context_root.map(str::to_string);
-    (metrics, context, resolved_sid)
+    )
 }
 
 pub fn parse_freebuff_session_quota_json(text: &str, now_secs: u64) -> Option<Vec<QuotaMetric>> {
@@ -5670,5 +5734,109 @@ conn.commit()
         assert_eq!(resolved.root_id.as_deref(), Some("conv_exact"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn antigravity_prefers_fresh_bridge_and_falls_back_to_local_transcripts() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "herdr-tui-agy-bridge-fallback-{}-{nanos}",
+            std::process::id()
+        ));
+        let agy_root = root.join("agy");
+        let bridge_dir = root.join("bridge");
+        let conv_log = agy_root.join("brain/conv-local/.system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(conv_log.parent().unwrap()).unwrap();
+        let now = 1_780_000_000u64;
+        fs::write(
+            &conv_log,
+            format!(
+                r#"{{"type":"PLANNER_RESPONSE","created_at":{},"input_tokens":4000,"output_tokens":500,"cache_read_tokens":1000}}"#,
+                now - 30
+            ),
+        )
+        .unwrap();
+
+        let hint = AgySessionHint {
+            conversation_id: Some("conv-local".to_string()),
+            terminal_id: Some("t42".to_string()),
+            session_scope: Some("default".to_string()),
+            ..Default::default()
+        };
+        let mut cache = AgyFileCache::default();
+
+        // 1. No bridge files yet -> falls back to local transcript usage & context without window cap
+        let (metrics, ctx, sid) = collect_antigravity_metrics_and_context_with_dirs(
+            Some(&agy_root),
+            Some(&bridge_dir),
+            now,
+            0,
+            Some(&hint),
+            &mut cache,
+        );
+        assert!(metrics.iter().any(|m| m.value_text.is_some()));
+        assert_eq!(
+            ctx,
+            Some(ContextUsage {
+                tokens: 5_000,
+                window: None
+            })
+        );
+        assert_eq!(sid.as_deref(), Some("conv-local"));
+
+        // 2. Write fresh bridge snapshot -> switches to authoritative progress-bar quota & exact window cap
+        let payload = r#"{
+            "conversation_id": "conv-bridge",
+            "context_window": { "context_window_size": 1048576, "used_percentage": 25.0 },
+            "quota": { "gemini-weekly": { "remaining_fraction": 0.90, "reset_in_seconds": 3600 } }
+        }"#;
+        let (snap, _) = crate::agy_bridge::parse_agy_payload(payload, now - 5).unwrap();
+        crate::agy_bridge::write_ingested_snapshot(&bridge_dir, "default", Some("t42"), &snap)
+            .unwrap();
+
+        let (metrics, ctx, sid) = collect_antigravity_metrics_and_context_with_dirs(
+            Some(&agy_root),
+            Some(&bridge_dir),
+            now,
+            0,
+            Some(&hint),
+            &mut cache,
+        );
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].window_label, "7d");
+        assert!(metrics[0].value_text.is_none());
+        assert!((metrics[0].remaining_percent - 90.0).abs() < 1e-6);
+        assert_eq!(
+            ctx,
+            Some(ContextUsage {
+                tokens: 262_144,
+                window: Some(1_048_576)
+            })
+        );
+        assert_eq!(sid.as_deref(), Some("conv-bridge"));
+
+        // 3. Quota becomes stale while session snapshot is still fresh -> falls back to local quota metrics
+        //    while retaining accurate bridge context.
+        let (metrics, ctx, _) = collect_antigravity_metrics_and_context_with_dirs(
+            Some(&agy_root),
+            Some(&bridge_dir),
+            now + crate::agy_bridge::BRIDGE_QUOTA_MAX_AGE_SECS + 10,
+            0,
+            Some(&hint),
+            &mut cache,
+        );
+        assert!(metrics.iter().any(|m| m.value_text.is_some()));
+        assert_eq!(
+            ctx,
+            Some(ContextUsage {
+                tokens: 262_144,
+                window: Some(1_048_576)
+            })
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
