@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.0](https://github.com/xxb/herdr-tui/compare/v0.20.0...v0.21.0) (2026-12-08)
+
+
+### Features
+
+* **ui:** add global bottom status bar toggle (^b u, --no-bottom-bar, ui.bottom_bar) (Fixes [#139](https://github.com/xxb/herdr-tui/issues/139)) ([#140](https://github.com/xxb/herdr-tui/issues/140)) ([2c66e1e](https://github.com/xxb/herdr-tui/commit/2c66e1ed5a7a0784f333037a5f3fb107cc8ca0ca))
+
 ## [0.20.0](https://github.com/xxb/herdr-tui/compare/v0.19.1...v0.20.0) (2026-12-08)
 
 
