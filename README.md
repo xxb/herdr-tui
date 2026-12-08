@@ -108,7 +108,7 @@ mkdir -p ~/.local/bin && install -m 755 target/release/hct ~/.local/bin/hct
 | `--eink-color` / `--no-eink-color` | Enable or disable Kaleido color E-Ink accents (implies `-e`) |
 | `--eink-interval-ms <ms>` | Frame coalescing interval in E-Ink mode (default `250`, max `2000`) |
 | `--compact` / `--no-compact` | Fold contiguous AI process/tool rows into 1 in-place ticker row |
-| `--bottom-bar` / `--no-bottom-bar` | Show or hide the 1-row bottom quota/status bar to reclaim 1 terminal row (toggle anytime with `^b u`) |
+| `--bottom-bar` / `--no-bottom-bar` | Show or hide the 1-row bottom quota/status bar to reclaim 1 terminal row (toggle anytime with `^b u`; while hidden, `▼ BOT (+N)` and `✓ Copied` float automatically in the bottom-right corner without resizing) |
 | `--allow-nested` / `--no-allow-nested` | Allow or block launching inside `hc`, `herdr`, `tmux`, `zellij`, or `screen` |
 | `--version` | Print installed version |
 | `agy-bridge install` / `uninstall` / `status` | Opt-in local snapshot bridge via Antigravity CLI's official `title` hook for exact remaining quota & context window (leaves `statusLine` untouched; falls back to local logs when off) |
