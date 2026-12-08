@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.0](https://github.com/xxb/herdr-tui/compare/v0.22.0...v0.23.0) (2026-12-08)
+
+
+### Features
+
+* **ui:** float bottom-right BOT and Copied pills when bottom bar is hidden ([#148](https://github.com/xxb/herdr-tui/issues/148)) ([b72104e](https://github.com/xxb/herdr-tui/commit/b72104eb0a055ed892851dc27c88912bd97aa5c3))
+
 ## [0.22.0](https://github.com/xxb/herdr-tui/compare/v0.21.0...v0.22.0) (2026-12-08)
 
 
