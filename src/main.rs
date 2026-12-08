@@ -6220,6 +6220,9 @@ fn run_app_loop(
                                                 selection_compact_view = None;
                                                 if show_bottom_bar != prev_bottom_bar {
                                                     pending_pty_resize = None;
+                                                    let _ = FileConfig::save_bottom_bar(
+                                                        show_bottom_bar,
+                                                    );
                                                 }
                                             }
                                             if action_force_clear {
@@ -6425,6 +6428,9 @@ fn run_app_loop(
                                                 selection_compact_view = None;
                                                 if show_bottom_bar != prev_bottom_bar {
                                                     pending_pty_resize = None;
+                                                    let _ = FileConfig::save_bottom_bar(
+                                                        show_bottom_bar,
+                                                    );
                                                 }
                                                 dirty = true;
                                             }
@@ -6735,6 +6741,9 @@ fn run_app_loop(
                                                     selection_compact_view = None;
                                                     if show_bottom_bar != prev_bottom_bar {
                                                         pending_pty_resize = None;
+                                                        let _ = FileConfig::save_bottom_bar(
+                                                            show_bottom_bar,
+                                                        );
                                                     }
                                                     dirty = true;
                                                 }
@@ -7245,6 +7254,7 @@ fn run_app_loop(
                                 selection_compact_view = None;
                                 if show_bottom_bar != prev_bottom_bar {
                                     pending_pty_resize = None;
+                                    let _ = FileConfig::save_bottom_bar(show_bottom_bar);
                                 }
                                 dirty = true;
                             }
