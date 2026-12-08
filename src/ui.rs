@@ -158,6 +158,10 @@ pub fn collect_overview_items(world: &World, query: &str) -> Vec<OverviewItem> {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| space.folder.clone());
         let state = world.tab_state(tab);
+        let short_label = info
+            .map(TerminalInfo::short_label)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
         let detail = info
             .and_then(|i| {
                 i.status_msg
@@ -167,12 +171,17 @@ pub fn collect_overview_items(world: &World, query: &str) -> Vec<OverviewItem> {
                         (!i.title.is_empty() && i.title != tab_name).then_some(i.title.as_str())
                     })
             })
+            .or_else(|| {
+                (!short_label.is_empty() && short_label != tab_name && short_label != term_addr)
+                    .then_some(short_label.as_str())
+            })
             .unwrap_or("")
             .to_string();
         let hay = format!(
-            "{} {} {} {} {} {}",
+            "{} {} {} {} {} {} {}",
             tab_number,
             tab_name.to_lowercase(),
+            short_label.to_lowercase(),
             term_addr.to_lowercase(),
             state.label(),
             cwd.to_lowercase(),
@@ -309,16 +318,20 @@ pub fn collect_fuzzy_items(world: &World, query: &str) -> Vec<FuzzyItem> {
         for (ti, tab) in space.tabs.iter().enumerate() {
             let tname = world.tab_display_name(space, ti);
             let addr = world.active_terminal_for_tab(tab).unwrap_or_default();
-            let cwd = world
-                .terminals
-                .get(&addr)
+            let info = world.terminals.get(&addr);
+            let short_label = info
+                .map(TerminalInfo::short_label)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default();
+            let cwd = info
                 .map(|info| info.effective_cwd().to_string())
                 .unwrap_or_else(|| space.folder.clone());
             let state = world.tab_state(tab);
             let hay = format!(
-                "{} {} {} {} {}",
+                "{} {} {} {} {} {}",
                 sname.to_lowercase(),
                 tname.to_lowercase(),
+                short_label.to_lowercase(),
                 addr.to_lowercase(),
                 state.label(),
                 cwd.to_lowercase()
@@ -13966,6 +13979,71 @@ mod tests {
                 .join("\n");
             assert!(rendered.contains(expect_lbl));
             assert!(rendered.contains("^b u"));
+        }
+    }
+
+    #[test]
+    fn overview_and_fuzzy_show_smart_dir_tab_name_and_match_underlying_agent_label() {
+        let mut world = World::default();
+        world.terminals.insert(
+            "t1".to_string(),
+            TerminalInfo {
+                address: "t1".to_string(),
+                cwd: "/work/demo-app".to_string(),
+                fg_name: Some("claude".to_string()),
+                status_app: Some("claude".to_string()),
+                ..TerminalInfo::default()
+            },
+        );
+        world.terminals.insert(
+            "t2".to_string(),
+            TerminalInfo {
+                address: "t2".to_string(),
+                cwd: "/work/other-repo".to_string(),
+                fg_name: Some("codex".to_string()),
+                status_app: Some("codex".to_string()),
+                ..TerminalInfo::default()
+            },
+        );
+        world.doc.spaces.push(SharedSpace {
+            id: "s1".to_string(),
+            name: String::new(),
+            folder: "/work/demo-app".to_string(),
+            tabs: vec![
+                crate::model::make_single_terminal_tab("tab1", "", "t1"),
+                crate::model::make_single_terminal_tab("tab2", "", "t2"),
+            ],
+            ..SharedSpace::default()
+        });
+
+        let overview_all = collect_overview_items(&world, "");
+        let tab2_overview = overview_all.iter().find_map(|item| match item {
+            OverviewItem::Tab {
+                tab_id,
+                tab_name,
+                detail,
+                ..
+            } if tab_id == "tab2" => Some((tab_name.as_str(), detail.as_str())),
+            _ => None,
+        });
+        assert_eq!(tab2_overview, Some(("other-repo", "codex")));
+
+        // Searching by either directory name or underlying agent name matches tab2
+        for query in ["other-repo", "codex"] {
+            let overview = collect_overview_items(&world, query);
+            assert!(
+                overview
+                    .iter()
+                    .any(|it| matches!(it, OverviewItem::Tab { tab_id, .. } if tab_id == "tab2")),
+                "overview query `{query}` should match tab2"
+            );
+            let fuzzy = collect_fuzzy_items(&world, query);
+            assert!(
+                fuzzy
+                    .iter()
+                    .any(|it| it.tab_id == "tab2" && it.tab_name == "other-repo"),
+                "fuzzy query `{query}` should match tab2"
+            );
         }
     }
 }

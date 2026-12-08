@@ -513,6 +513,67 @@ pub fn folder_basename(folder: &str) -> String {
         .to_string()
 }
 
+fn normalize_dir_path(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        return Some(&trimmed[..1]);
+    }
+    if stripped.len() == 2
+        && stripped.as_bytes()[0].is_ascii_alphabetic()
+        && stripped.as_bytes()[1] == b':'
+    {
+        return Some(&trimmed[..trimmed.len().min(3)]);
+    }
+    Some(stripped)
+}
+
+fn dir_short_label(norm_path: &str, home_dir: Option<&str>) -> String {
+    if home_dir.and_then(normalize_dir_path) == Some(norm_path) {
+        return "~".to_string();
+    }
+    if norm_path == "/" || norm_path == "\\" {
+        return norm_path.to_string();
+    }
+    if norm_path.len() <= 3
+        && norm_path.as_bytes().get(1) == Some(&b':')
+        && norm_path
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return norm_path.to_string();
+    }
+    norm_path
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(norm_path)
+        .to_string()
+}
+
+fn dir_disambiguated_label(norm_path: &str, home_dir: Option<&str>) -> String {
+    let base = dir_short_label(norm_path, home_dir);
+    if base == "~" || base == norm_path {
+        return base;
+    }
+    let Some(sep_idx) = norm_path.rfind(['/', '\\']) else {
+        return base;
+    };
+    let parent_raw = &norm_path[..sep_idx];
+    let Some(parent_norm) = normalize_dir_path(parent_raw) else {
+        return norm_path.to_string();
+    };
+    let parent = dir_short_label(parent_norm, home_dir);
+    if parent.ends_with(['/', '\\']) {
+        format!("{parent}{base}")
+    } else {
+        format!("{parent}/{base}")
+    }
+}
+
 #[derive(Default)]
 pub struct World {
     pub doc: AppDocument,
@@ -1251,19 +1312,113 @@ impl World {
         "space".to_string()
     }
 
-    pub fn tab_display_name(&self, space: &SharedSpace, tab_idx: usize) -> String {
+    /// Resolve the Space's reference working directory for smart tab labeling.
+    ///
+    /// Returns `Some(norm_path)` when the Space represents a single reference directory:
+    /// - `space.folder` whenever non-empty;
+    /// - otherwise the first tab's `effective_cwd()` when `space.name` is empty (matching
+    ///   `space_display_name`) or when all tabs in the Space share a single working directory.
+    ///
+    /// Returns `None` for custom-named Spaces with no `space.folder` whose tabs span multiple
+    /// distinct directories, so each tab displays its own directory label.
+    fn space_reference_cwd<'a>(&'a self, space: &'a SharedSpace) -> Option<&'a str> {
+        if let Some(folder) = normalize_dir_path(&space.folder) {
+            return Some(folder);
+        }
+        let mut first_cwd: Option<&str> = None;
+        let mut has_multiple_cwds = false;
+        for tab in &space.tabs {
+            let Some(addr) = self.active_terminal_for_tab_ref(tab) else {
+                continue;
+            };
+            let Some(cwd) = self
+                .terminals
+                .get(addr)
+                .and_then(|info| normalize_dir_path(info.effective_cwd()))
+            else {
+                continue;
+            };
+            match first_cwd {
+                None => first_cwd = Some(cwd),
+                Some(prev) if prev != cwd => {
+                    has_multiple_cwds = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if space.name.trim().is_empty() || !has_multiple_cwds {
+            first_cwd
+        } else {
+            None
+        }
+    }
+
+    fn tab_smart_dir_path<'a>(
+        &'a self,
+        tab: &SharedTab,
+        space_ref: Option<&str>,
+    ) -> Option<&'a str> {
+        if !tab.name.is_empty() {
+            return None;
+        }
+        let addr = self.active_terminal_for_tab_ref(tab)?;
+        let info = self.terminals.get(addr)?;
+        if info.name.as_deref().is_some_and(|n| !n.is_empty()) {
+            return None;
+        }
+        let tab_cwd = normalize_dir_path(info.effective_cwd())?;
+        if space_ref == Some(tab_cwd) {
+            return None;
+        }
+        Some(tab_cwd)
+    }
+
+    fn tab_display_name_with_home(
+        &self,
+        space: &SharedSpace,
+        tab_idx: usize,
+        home_dir: Option<&str>,
+    ) -> String {
         let Some(tab) = space.tabs.get(tab_idx) else {
             return (tab_idx + 1).to_string();
         };
         if !tab.name.is_empty() {
             return tab.name.clone();
         }
-        if let Some(addr) = self.active_terminal_for_tab_ref(tab) {
-            if let Some(info) = self.terminals.get(addr) {
-                return info.short_label();
-            }
+        let Some(addr) = self.active_terminal_for_tab_ref(tab) else {
+            return (tab_idx + 1).to_string();
+        };
+        let Some(info) = self.terminals.get(addr) else {
+            return (tab_idx + 1).to_string();
+        };
+        let space_ref = self.space_reference_cwd(space);
+        if let Some(tab_cwd) = self.tab_smart_dir_path(tab, space_ref) {
+            let base = dir_short_label(tab_cwd, home_dir);
+            let collides_with_space = space.name.trim().is_empty()
+                && space_ref
+                    .is_some_and(|sref| sref != tab_cwd && dir_short_label(sref, home_dir) == base);
+            let collides_with_sibling = !collides_with_space
+                && space.tabs.iter().enumerate().any(|(other_idx, other_tab)| {
+                    other_idx != tab_idx
+                        && self
+                            .tab_smart_dir_path(other_tab, space_ref)
+                            .is_some_and(|other_cwd| {
+                                other_cwd != tab_cwd && dir_short_label(other_cwd, home_dir) == base
+                            })
+                });
+            return if collides_with_space || collides_with_sibling {
+                dir_disambiguated_label(tab_cwd, home_dir)
+            } else {
+                base
+            };
         }
-        (tab_idx + 1).to_string()
+        info.short_label()
+    }
+
+    pub fn tab_display_name(&self, space: &SharedSpace, tab_idx: usize) -> String {
+        let home = std::env::var("HOME").ok();
+        self.tab_display_name_with_home(space, tab_idx, home.as_deref())
     }
 
     pub fn tab_state(&self, tab: &SharedTab) -> AgentState {
@@ -2282,5 +2437,229 @@ mod tests {
         );
         assert_eq!(world.terminals["t1"].status_ms, None);
         assert_eq!(world.terminals["t1"].status_title, None);
+    }
+
+    #[test]
+    fn smart_tab_display_name_switches_between_program_and_directory_by_space_context() {
+        let mut world = World::default();
+        let make_term =
+            |addr: &str, cwd: &str, fg_cwd: Option<&str>, app: Option<&str>, fg: &str| {
+                TerminalInfo {
+                    address: addr.to_string(),
+                    cwd: cwd.to_string(),
+                    fg_cwd: fg_cwd.map(String::from),
+                    fg_name: Some(fg.to_string()),
+                    status_app: app.map(String::from),
+                    ..TerminalInfo::default()
+                }
+            };
+
+        world.terminals.insert(
+            "t1".into(),
+            make_term("t1", "/work/demo-app/", None, Some("claude"), "claude"),
+        );
+        world.terminals.insert(
+            "t2".into(),
+            make_term("t2", "/work/demo-app", None, Some("codex"), "codex"),
+        );
+        world.terminals.insert(
+            "t3".into(),
+            make_term(
+                "t3",
+                "/work/demo-app",
+                Some("/work/other-repo"),
+                Some("antigravity"),
+                "agy",
+            ),
+        );
+        world.terminals.insert(
+            "t4".into(),
+            make_term("t4", "/work/demo-app", Some("/home/demo"), None, "zsh"),
+        );
+        world.terminals.insert(
+            "t5".into(),
+            make_term("t5", "/work/demo-app", Some("/"), None, "zsh"),
+        );
+        world.terminals.insert("t6".into(), {
+            let mut t = make_term("t6", "/work/other-repo", None, Some("codex"), "codex");
+            t.name = Some("build".to_string());
+            t
+        });
+        world.terminals.insert(
+            "t7".into(),
+            make_term("t7", "/work/other-repo", None, None, "zsh"),
+        );
+
+        let space = SharedSpace {
+            id: "s1".into(),
+            name: String::new(),
+            folder: "/work/demo-app".into(),
+            tabs: vec![
+                make_single_terminal_tab("tab1", "", "t1"),
+                make_single_terminal_tab("tab2", "", "t2"),
+                make_single_terminal_tab("tab3", "", "t3"),
+                make_single_terminal_tab("tab4", "", "t4"),
+                make_single_terminal_tab("tab5", "", "t5"),
+                make_single_terminal_tab("tab6", "", "t6"),
+                make_single_terminal_tab("tab7", "deploy", "t7"),
+            ],
+            ..SharedSpace::default()
+        };
+
+        let home = Some("/home/demo");
+        // Same directory as Space (ignoring trailing slash) -> keep agent/program name
+        assert_eq!(world.tab_display_name_with_home(&space, 0, home), "claude");
+        assert_eq!(world.tab_display_name_with_home(&space, 1, home), "codex");
+        // Different directory -> show directory basename
+        assert_eq!(
+            world.tab_display_name_with_home(&space, 2, home),
+            "other-repo"
+        );
+        // Home directory -> `~`, root directory -> `/`
+        assert_eq!(world.tab_display_name_with_home(&space, 3, home), "~");
+        assert_eq!(world.tab_display_name_with_home(&space, 4, home), "/");
+        // Explicit terminal name and manual tab rename always win
+        assert_eq!(world.tab_display_name_with_home(&space, 5, home), "build");
+        assert_eq!(world.tab_display_name_with_home(&space, 6, home), "deploy");
+
+        // Clearing `fg_cwd` back to Space folder restores program name dynamically
+        world.terminals.get_mut("t4").unwrap().fg_cwd = None;
+        assert_eq!(world.tab_display_name_with_home(&space, 3, home), "zsh");
+    }
+
+    #[test]
+    fn smart_tab_display_name_disambiguates_basename_collisions_and_custom_spaces() {
+        let mut world = World::default();
+        let make_term = |addr: &str, cwd: &str, fg: &str| TerminalInfo {
+            address: addr.to_string(),
+            cwd: cwd.to_string(),
+            fg_name: Some(fg.to_string()),
+            ..TerminalInfo::default()
+        };
+
+        world
+            .terminals
+            .insert("t1".into(), make_term("t1", "/work/frontend/src", "agy"));
+        world
+            .terminals
+            .insert("t2".into(), make_term("t2", "/work/backend/src", "agy"));
+        world
+            .terminals
+            .insert("t3".into(), make_term("t3", "/home/demo/src", "zsh"));
+        world
+            .terminals
+            .insert("t4".into(), make_term("t4", "/work/docs", "claude"));
+        world
+            .terminals
+            .insert("t5".into(), make_term("t5", "/work/docs", "zsh"));
+
+        let space = SharedSpace {
+            id: "s1".into(),
+            name: String::new(),
+            folder: "/work/root".into(),
+            tabs: vec![
+                make_single_terminal_tab("tab1", "", "t1"),
+                make_single_terminal_tab("tab2", "", "t2"),
+                make_single_terminal_tab("tab3", "", "t3"),
+                make_single_terminal_tab("tab4", "", "t4"),
+                make_single_terminal_tab("tab5", "", "t5"),
+            ],
+            ..SharedSpace::default()
+        };
+        let home = Some("/home/demo");
+
+        // Different paths sharing basename `src` include parent segment (with `~` for home)
+        assert_eq!(
+            world.tab_display_name_with_home(&space, 0, home),
+            "frontend/src"
+        );
+        assert_eq!(
+            world.tab_display_name_with_home(&space, 1, home),
+            "backend/src"
+        );
+        assert_eq!(world.tab_display_name_with_home(&space, 2, home), "~/src");
+        // Two tabs in the exact same non-space directory do NOT falsely disambiguate
+        assert_eq!(world.tab_display_name_with_home(&space, 3, home), "docs");
+        assert_eq!(world.tab_display_name_with_home(&space, 4, home), "docs");
+
+        // Collision with Space's own displayed folder basename (`src`) disambiguates the tab
+        let space_src = SharedSpace {
+            id: "s2".into(),
+            name: String::new(),
+            folder: "/work/main/src".into(),
+            tabs: vec![make_single_terminal_tab("tab1", "", "t1")],
+            ..SharedSpace::default()
+        };
+        assert_eq!(
+            world.tab_display_name_with_home(&space_src, 0, home),
+            "frontend/src"
+        );
+
+        // Custom-named Space with empty folder:
+        // 1) All tabs in one directory -> keep program names
+        let custom_single = SharedSpace {
+            id: "s3".into(),
+            name: "Work".into(),
+            folder: String::new(),
+            tabs: vec![
+                make_single_terminal_tab("tab4", "", "t4"),
+                make_single_terminal_tab("tab5", "", "t5"),
+            ],
+            ..SharedSpace::default()
+        };
+        assert_eq!(
+            world.tab_display_name_with_home(&custom_single, 0, home),
+            "claude"
+        );
+        assert_eq!(
+            world.tab_display_name_with_home(&custom_single, 1, home),
+            "zsh"
+        );
+
+        // 2) Tabs spanning multiple directories -> every tab displays its directory name
+        world
+            .terminals
+            .insert("t6".into(), make_term("t6", "/work/alpha", "agy"));
+        world
+            .terminals
+            .insert("t7".into(), make_term("t7", "/work/beta", "agy"));
+        let custom_multi = SharedSpace {
+            id: "s4".into(),
+            name: "Work".into(),
+            folder: String::new(),
+            tabs: vec![
+                make_single_terminal_tab("tab6", "", "t6"),
+                make_single_terminal_tab("tab7", "", "t7"),
+            ],
+            ..SharedSpace::default()
+        };
+        assert_eq!(
+            world.tab_display_name_with_home(&custom_multi, 0, home),
+            "alpha"
+        );
+        assert_eq!(
+            world.tab_display_name_with_home(&custom_multi, 1, home),
+            "beta"
+        );
+
+        // Empty space.folder + empty space.name: first tab's cwd is implicit Space reference
+        let implicit_space = SharedSpace {
+            id: "s5".into(),
+            name: String::new(),
+            folder: String::new(),
+            tabs: vec![
+                make_single_terminal_tab("tab6", "", "t6"),
+                make_single_terminal_tab("tab7", "", "t7"),
+            ],
+            ..SharedSpace::default()
+        };
+        assert_eq!(
+            world.tab_display_name_with_home(&implicit_space, 0, home),
+            "agy"
+        );
+        assert_eq!(
+            world.tab_display_name_with_home(&implicit_space, 1, home),
+            "beta"
+        );
     }
 }
