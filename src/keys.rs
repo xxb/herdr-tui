@@ -221,6 +221,138 @@ fn extract_trailing_comment(rhs: &str) -> &str {
     ""
 }
 
+fn update_inline_table_bool(rhs: &str, key: &str, value: bool) -> Option<String> {
+    let bytes = rhs.as_bytes();
+    let open = bytes.iter().position(|b| !matches!(b, b' ' | b'\t'))?;
+    if bytes[open] != b'{' {
+        return None;
+    }
+
+    let mut depth_brace = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut close = None;
+    let mut top_commas = Vec::new();
+
+    let mut i = open;
+    while i < bytes.len() {
+        if in_double {
+            if bytes[i] == b'\\' {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if bytes[i] == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match bytes[i] {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'{' => depth_brace += 1,
+                b'}' => {
+                    depth_brace = depth_brace.saturating_sub(1);
+                    if depth_brace == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                b'[' => depth_bracket += 1,
+                b']' => depth_bracket = depth_bracket.saturating_sub(1),
+                b',' if depth_brace == 1 && depth_bracket == 0 => top_commas.push(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let close = close?;
+    let after_brace = &rhs[close + 1..];
+    let after_trim = after_brace.trim();
+    if !after_trim.is_empty() && !after_trim.starts_with('#') {
+        return None;
+    }
+
+    // Build top-level entry spans inside `{ ... }`
+    let mut spans = Vec::new();
+    let mut seg_start = open + 1;
+    for comma in top_commas {
+        spans.push((seg_start, comma));
+        seg_start = comma + 1;
+    }
+    spans.push((seg_start, close));
+
+    for (start, end) in spans {
+        let entry = &rhs[start..end];
+        let eb = entry.as_bytes();
+        let mut eq_rel = None;
+        let mut j = 0;
+        let mut d_q = false;
+        let mut s_q = false;
+        while j < eb.len() {
+            if d_q {
+                if eb[j] == b'\\' {
+                    j = j.saturating_add(2);
+                    continue;
+                }
+                if eb[j] == b'"' {
+                    d_q = false;
+                }
+            } else if s_q {
+                if eb[j] == b'\'' {
+                    s_q = false;
+                }
+            } else {
+                match eb[j] {
+                    b'"' => d_q = true,
+                    b'\'' => s_q = true,
+                    b'=' => {
+                        eq_rel = Some(j);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+        let Some(eq_rel) = eq_rel else {
+            continue;
+        };
+        let lhs = entry[..eq_rel].trim();
+        if !lhs.contains('.') && strip_toml_quotes(lhs) == key {
+            let val_part = &entry[eq_rel + 1..];
+            let lead_ws = val_part.len() - val_part.trim_start().len();
+            let trail_ws = val_part.len() - val_part.trim_end().len();
+            let replace_start = start + eq_rel + 1 + lead_ws;
+            let replace_end = end - trail_ws;
+            let mut out = String::with_capacity(rhs.len() + 8);
+            out.push_str(&rhs[..replace_start]);
+            out.push_str(if value { "true" } else { "false" });
+            out.push_str(&rhs[replace_end..]);
+            return Some(out);
+        }
+    }
+
+    // Key absent: insert inside `{ ... }` preserving surrounding spacing and trailing comment.
+    let inner = &rhs[open + 1..close];
+    if inner.trim().is_empty() {
+        return Some(format!(
+            "{}{{ {key} = {value} }}{after_brace}",
+            &rhs[..open]
+        ));
+    }
+    let last_non_ws_rel = inner.trim_end().len();
+    let insert_at = open + 1 + last_non_ws_rel;
+    let mut out = String::with_capacity(rhs.len() + key.len() + 10);
+    out.push_str(&rhs[..insert_at]);
+    out.push_str(&format!(", {key} = {value}"));
+    out.push_str(&rhs[insert_at..]);
+    Some(out)
+}
+
 fn verify_ui_bool(toml_text: &str, key: &str, expected: bool) -> bool {
     toml::from_str::<toml::Value>(toml_text)
         .ok()
@@ -264,6 +396,7 @@ pub(crate) fn upsert_ui_bool_in_toml(existing: &str, key: &str, value: bool) -> 
     let mut ui_header_idx: Option<usize> = None;
     let mut ui_section_end: Option<usize> = None;
     let mut ui_key_indent: Option<String> = None;
+    let mut last_root_ui_dotted: Option<(usize, String)> = None;
     let mut replaced = false;
 
     for (idx, line) in lines.iter_mut().enumerate() {
@@ -308,12 +441,22 @@ pub(crate) fn upsert_ui_bool_in_toml(existing: &str, key: &str, value: bool) -> 
                 break;
             }
         } else if in_root {
+            if !lhs_trim.contains('.') && strip_toml_quotes(lhs_trim) == "ui" {
+                if let Some(new_rhs) = update_inline_table_bool(rhs, key, value) {
+                    *line = format!("{lhs}={new_rhs}");
+                    replaced = true;
+                    break;
+                }
+            }
             let mut segs = lhs_trim.split('.').map(strip_toml_quotes);
-            if segs.next() == Some("ui") && segs.next() == Some(key) && segs.next().is_none() {
-                let comment = extract_trailing_comment(rhs);
-                *line = format!("{indent}{lhs_trim} = {value}{comment}");
-                replaced = true;
-                break;
+            if segs.next() == Some("ui") {
+                if segs.next() == Some(key) && segs.next().is_none() {
+                    let comment = extract_trailing_comment(rhs);
+                    *line = format!("{indent}{lhs_trim} = {value}{comment}");
+                    replaced = true;
+                    break;
+                }
+                last_root_ui_dotted = Some((idx, indent.to_string()));
             }
         }
     }
@@ -327,6 +470,8 @@ pub(crate) fn upsert_ui_bool_in_toml(existing: &str, key: &str, value: bool) -> 
             }
             let indent = ui_key_indent.unwrap_or_default();
             lines.insert(insert_at, format!("{indent}{key} = {value}"));
+        } else if let Some((dotted_idx, indent)) = last_root_ui_dotted {
+            lines.insert(dotted_idx + 1, format!("{indent}ui.{key} = {value}"));
         } else {
             if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
                 lines.push(String::new());
@@ -339,26 +484,9 @@ pub(crate) fn upsert_ui_bool_in_toml(existing: &str, key: &str, value: bool) -> 
     let mut candidate = lines.join(eol);
     candidate.push_str(eol);
     if verify_ui_bool(&candidate, key, value) {
-        return Ok(candidate);
-    }
-
-    // Fallback for exotic valid TOML forms (e.g. inline `ui = { bottom_bar = true }`).
-    let mut root = match parsed {
-        toml::Value::Table(t) => t,
-        _ => return Err(()),
-    };
-    let ui_entry = root
-        .entry("ui".to_string())
-        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
-    let ui_tbl = ui_entry.as_table_mut().ok_or(())?;
-    ui_tbl.insert(key.to_string(), toml::Value::Boolean(value));
-    let mut serialized = toml::to_string_pretty(&root).map_err(|_| ())?;
-    if !serialized.ends_with('\n') {
-        serialized.push('\n');
-    }
-    if verify_ui_bool(&serialized, key, value) {
-        Ok(serialized)
+        Ok(candidate)
     } else {
+        // Fail closed rather than re-serializing the whole document and stripping user comments.
         Err(())
     }
 }
@@ -1213,15 +1341,35 @@ prefix = \"ctrl+b\"
         let dotted_upd = upsert_ui_bool_in_toml(dotted, "bottom_bar", false).unwrap();
         assert_eq!(dotted_upd, "ui.bottom_bar = false # inline\n");
 
-        // 5. Inline table and implicit dotted table fall back cleanly to valid TOML
-        let inline = "ui = { eink = true, bottom_bar = true }\n";
+        // 5. Inline table (update + insert) and implicit dotted table preserve comments in-place
+        let inline = "# top note\nui = { eink = true, bottom_bar = true } # inline note\n";
         let inline_upd = upsert_ui_bool_in_toml(inline, "bottom_bar", false).unwrap();
+        assert_eq!(
+            inline_upd,
+            "# top note\nui = { eink = true, bottom_bar = false } # inline note\n"
+        );
         let inline_cfg: FileConfig = toml::from_str(&inline_upd).unwrap();
         assert_eq!(inline_cfg.ui.eink, Some(true));
         assert_eq!(inline_cfg.ui.bottom_bar, Some(false));
 
-        let implicit = "ui.eink = true\n";
+        let inline_insert = "# keep header\nui = { eink = true } # keep tail\n";
+        let inline_ins_upd = upsert_ui_bool_in_toml(inline_insert, "bottom_bar", false).unwrap();
+        assert_eq!(
+            inline_ins_upd,
+            "# keep header\nui = { eink = true, bottom_bar = false } # keep tail\n"
+        );
+        let inline_empty = "# empty inline\nui = {} # note\n";
+        assert_eq!(
+            upsert_ui_bool_in_toml(inline_empty, "bottom_bar", false).unwrap(),
+            "# empty inline\nui = { bottom_bar = false } # note\n"
+        );
+
+        let implicit = "# keep dotted note\nui.eink = true # eink comment\n";
         let implicit_upd = upsert_ui_bool_in_toml(implicit, "bottom_bar", false).unwrap();
+        assert_eq!(
+            implicit_upd,
+            "# keep dotted note\nui.eink = true # eink comment\nui.bottom_bar = false\n"
+        );
         let implicit_cfg: FileConfig = toml::from_str(&implicit_upd).unwrap();
         assert_eq!(implicit_cfg.ui.eink, Some(true));
         assert_eq!(implicit_cfg.ui.bottom_bar, Some(false));
