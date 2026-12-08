@@ -2,7 +2,10 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventState, KeyModifiers};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -77,16 +80,343 @@ pub struct KeysFileConfig {
     pub prefix: Option<String>,
 }
 
+fn resolve_config_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+}
+
+fn update_multiline_quote_state(line: &str, state: &mut Option<&'static str>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(delim) = *state {
+            let db = delim.as_bytes();
+            if delim == "\"\"\"" && bytes[i] == b'\\' {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if bytes[i..].starts_with(db) {
+                *state = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'#' => break,
+            b'"' => {
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    *state = Some("\"\"\"");
+                    i += 3;
+                } else {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = i.saturating_add(2);
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                if bytes[i..].starts_with(b"'''") {
+                    *state = Some("'''");
+                    i += 3;
+                } else {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn strip_toml_quotes(tok: &str) -> &str {
+    let t = tok.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn parse_table_header_name(trimmed: &str) -> Option<(bool, String)> {
+    if let Some(rest) = trimmed.strip_prefix("[[") {
+        let close = rest.find("]]")?;
+        let after = rest[close + 2..].trim();
+        if after.is_empty() || after.starts_with('#') {
+            return Some((true, rest[..close].trim().to_string()));
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let after = rest[close + 1..].trim();
+        if after.is_empty() || after.starts_with('#') {
+            return Some((false, rest[..close].trim().to_string()));
+        }
+    }
+    None
+}
+
+fn is_ui_table_name(raw_name: &str) -> bool {
+    !raw_name.contains('.') && strip_toml_quotes(raw_name) == "ui"
+}
+
+fn extract_trailing_comment(rhs: &str) -> &str {
+    let bytes = rhs.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        if in_double {
+            if bytes[i] == b'\\' {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if bytes[i] == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match bytes[i] {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' => {
+                    let mut start = i;
+                    while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
+                        start -= 1;
+                    }
+                    return &rhs[start..];
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    ""
+}
+
+fn verify_ui_bool(toml_text: &str, key: &str, expected: bool) -> bool {
+    toml::from_str::<toml::Value>(toml_text)
+        .ok()
+        .and_then(|v| v.get("ui")?.get(key)?.as_bool())
+        == Some(expected)
+}
+
+/// Update or insert `ui.<key> = <value>` in a TOML config string while preserving comments,
+/// formatting, and unknown keys. Refuses to overwrite syntactically invalid TOML.
+pub(crate) fn upsert_ui_bool_in_toml(existing: &str, key: &str, value: bool) -> Result<String, ()> {
+    if existing.trim().is_empty() {
+        return Ok(format!("[ui]\n{key} = {value}\n"));
+    }
+
+    let parsed: toml::Value = toml::from_str(existing).map_err(|_| ())?;
+    if let Some(ui_val) = parsed.get("ui") {
+        if !ui_val.is_table() {
+            return Err(());
+        }
+        if ui_val.get(key).and_then(toml::Value::as_bool) == Some(value) {
+            return Ok(existing.to_string());
+        }
+    }
+
+    let eol = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = existing
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
+    if existing.ends_with('\n') && lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+
+    let mut ml_state: Option<&'static str> = None;
+    let mut in_root = true;
+    let mut in_ui = false;
+    let mut ui_header_idx: Option<usize> = None;
+    let mut ui_section_end: Option<usize> = None;
+    let mut ui_key_indent: Option<String> = None;
+    let mut replaced = false;
+
+    for (idx, line) in lines.iter_mut().enumerate() {
+        let started_in_ml = ml_state.is_some();
+        let line_snapshot = line.clone();
+        update_multiline_quote_state(&line_snapshot, &mut ml_state);
+        if started_in_ml {
+            continue;
+        }
+        let trimmed = line_snapshot.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((is_array, tbl_name)) = parse_table_header_name(trimmed) {
+            if in_ui && ui_section_end.is_none() {
+                ui_section_end = Some(idx);
+            }
+            in_root = false;
+            in_ui = !is_array && is_ui_table_name(&tbl_name);
+            if in_ui && ui_header_idx.is_none() {
+                ui_header_idx = Some(idx);
+            }
+            continue;
+        }
+        let Some(eq_idx) = line_snapshot.find('=') else {
+            continue;
+        };
+        let lhs = &line_snapshot[..eq_idx];
+        let rhs = &line_snapshot[eq_idx + 1..];
+        let indent_len = lhs.len() - lhs.trim_start().len();
+        let indent = &lhs[..indent_len];
+        let lhs_trim = lhs.trim();
+
+        if in_ui {
+            if ui_key_indent.is_none() {
+                ui_key_indent = Some(indent.to_string());
+            }
+            if !lhs_trim.contains('.') && strip_toml_quotes(lhs_trim) == key {
+                let comment = extract_trailing_comment(rhs);
+                *line = format!("{indent}{lhs_trim} = {value}{comment}");
+                replaced = true;
+                break;
+            }
+        } else if in_root {
+            let mut segs = lhs_trim.split('.').map(strip_toml_quotes);
+            if segs.next() == Some("ui") && segs.next() == Some(key) && segs.next().is_none() {
+                let comment = extract_trailing_comment(rhs);
+                *line = format!("{indent}{lhs_trim} = {value}{comment}");
+                replaced = true;
+                break;
+            }
+        }
+    }
+
+    if !replaced {
+        if let Some(hdr_idx) = ui_header_idx {
+            let section_end = ui_section_end.unwrap_or(lines.len());
+            let mut insert_at = section_end;
+            while insert_at > hdr_idx + 1 && lines[insert_at - 1].trim().is_empty() {
+                insert_at -= 1;
+            }
+            let indent = ui_key_indent.unwrap_or_default();
+            lines.insert(insert_at, format!("{indent}{key} = {value}"));
+        } else {
+            if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push("[ui]".to_string());
+            lines.push(format!("{key} = {value}"));
+        }
+    }
+
+    let mut candidate = lines.join(eol);
+    candidate.push_str(eol);
+    if verify_ui_bool(&candidate, key, value) {
+        return Ok(candidate);
+    }
+
+    // Fallback for exotic valid TOML forms (e.g. inline `ui = { bottom_bar = true }`).
+    let mut root = match parsed {
+        toml::Value::Table(t) => t,
+        _ => return Err(()),
+    };
+    let ui_entry = root
+        .entry("ui".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let ui_tbl = ui_entry.as_table_mut().ok_or(())?;
+    ui_tbl.insert(key.to_string(), toml::Value::Boolean(value));
+    let mut serialized = toml::to_string_pretty(&root).map_err(|_| ())?;
+    if !serialized.ends_with('\n') {
+        serialized.push('\n');
+    }
+    if verify_ui_bool(&serialized, key, value) {
+        Ok(serialized)
+    } else {
+        Err(())
+    }
+}
+
+fn write_string_atomic(target: &Path, content: &str) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "config path has no parent",
+        )
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let existing_perms = std::fs::metadata(target).ok().map(|m| m.permissions());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".config.tmp-{}-{nanos}-{seq}.toml",
+        std::process::id()
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        if let Some(perms) = existing_perms {
+            let _ = std::fs::set_permissions(&tmp_path, perms);
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 impl FileConfig {
     pub fn load() -> Self {
-        let mut paths = Vec::new();
-        if let Some(cfg_dir) = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        {
-            paths.push(cfg_dir.join("herdr-tui/config.toml"));
-            paths.push(cfg_dir.join("herdr/config.toml"));
-        }
+        let Some(cfg_dir) = resolve_config_dir() else {
+            return Self::default();
+        };
+        Self::load_from_dir(&cfg_dir)
+    }
+
+    pub fn load_from_dir(cfg_dir: &Path) -> Self {
+        let paths = [
+            cfg_dir.join("herdr-tui/config.toml"),
+            cfg_dir.join("herdr/config.toml"),
+        ];
         for p in paths {
             if let Ok(text) = std::fs::read_to_string(&p) {
                 if let Ok(cfg) = toml::from_str::<FileConfig>(&text) {
@@ -95,6 +425,45 @@ impl FileConfig {
             }
         }
         Self::default()
+    }
+
+    pub fn save_bottom_bar(show: bool) -> std::io::Result<()> {
+        let Some(cfg_dir) = resolve_config_dir() else {
+            return Ok(());
+        };
+        Self::save_bottom_bar_in_dir(&cfg_dir, show)
+    }
+
+    pub fn save_bottom_bar_in_dir(cfg_dir: &Path, show: bool) -> std::io::Result<()> {
+        let primary = cfg_dir.join("herdr-tui/config.toml");
+        let legacy = cfg_dir.join("herdr/config.toml");
+
+        let (write_target, primary_exists, existing) =
+            if let Ok(meta) = std::fs::symlink_metadata(&primary) {
+                let target = if meta.file_type().is_symlink() {
+                    std::fs::canonicalize(&primary)?
+                } else {
+                    primary.clone()
+                };
+                let text = std::fs::read_to_string(&target)?;
+                (target, true, text)
+            } else if legacy.exists() {
+                let text = std::fs::read_to_string(&legacy)?;
+                (primary, false, text)
+            } else {
+                (primary, false, String::new())
+            };
+
+        let updated = upsert_ui_bool_in_toml(&existing, "bottom_bar", show).map_err(|()| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "existing config.toml is not valid TOML",
+            )
+        })?;
+        if primary_exists && updated == existing {
+            return Ok(());
+        }
+        write_string_atomic(&write_target, &updated)
     }
 }
 
@@ -782,5 +1151,169 @@ mod tests {
             encode_key_event_with_mode(&KeyEvent::new(KeyCode::F(13), KeyModifiers::NONE), kitty1),
             b"\x1b[57376u"
         );
+    }
+
+    #[test]
+    fn upsert_ui_bool_preserves_comments_unknown_keys_and_handles_toml_forms() {
+        // 1. Empty config creates clean [ui] table
+        assert_eq!(
+            upsert_ui_bool_in_toml("", "bottom_bar", false).unwrap(),
+            "[ui]\nbottom_bar = false\n"
+        );
+
+        // 2. Existing [ui] with comments, inline comments, unknown keys, and other tables
+        let src = "\
+# Global comment
+[keys]
+prefix = \"ctrl+a\"
+
+[ui]
+# keep this comment
+eink = true
+  bottom_bar = true   # user note
+custom_extra = 42
+
+[quota]
+claude_5h_messages = 100
+";
+        let updated = upsert_ui_bool_in_toml(src, "bottom_bar", false).unwrap();
+        assert!(updated.contains("# Global comment"));
+        assert!(updated.contains("prefix = \"ctrl+a\""));
+        assert!(updated.contains("# keep this comment"));
+        assert!(updated.contains("  bottom_bar = false   # user note"));
+        assert!(updated.contains("custom_extra = 42"));
+        assert!(updated.contains("claude_5h_messages = 100"));
+        let parsed: FileConfig = toml::from_str(&updated).unwrap();
+        assert_eq!(parsed.ui.bottom_bar, Some(false));
+        assert_eq!(parsed.ui.eink, Some(true));
+        assert_eq!(parsed.keys.prefix.as_deref(), Some("ctrl+a"));
+
+        // 3. Insert into [ui] that only has a commented-out bottom_bar line
+        let with_commented = "\
+[ui]
+eink = false
+# bottom_bar = true
+
+[keys]
+prefix = \"ctrl+b\"
+";
+        let inserted = upsert_ui_bool_in_toml(with_commented, "bottom_bar", false).unwrap();
+        assert!(inserted.contains("# bottom_bar = true"));
+        assert!(inserted.contains("\nbottom_bar = false\n\n[keys]"));
+        assert_eq!(
+            toml::from_str::<FileConfig>(&inserted)
+                .unwrap()
+                .ui
+                .bottom_bar,
+            Some(false)
+        );
+
+        // 4. Dotted root key updated in-place
+        let dotted = "ui.bottom_bar = true # inline\n";
+        let dotted_upd = upsert_ui_bool_in_toml(dotted, "bottom_bar", false).unwrap();
+        assert_eq!(dotted_upd, "ui.bottom_bar = false # inline\n");
+
+        // 5. Inline table and implicit dotted table fall back cleanly to valid TOML
+        let inline = "ui = { eink = true, bottom_bar = true }\n";
+        let inline_upd = upsert_ui_bool_in_toml(inline, "bottom_bar", false).unwrap();
+        let inline_cfg: FileConfig = toml::from_str(&inline_upd).unwrap();
+        assert_eq!(inline_cfg.ui.eink, Some(true));
+        assert_eq!(inline_cfg.ui.bottom_bar, Some(false));
+
+        let implicit = "ui.eink = true\n";
+        let implicit_upd = upsert_ui_bool_in_toml(implicit, "bottom_bar", false).unwrap();
+        let implicit_cfg: FileConfig = toml::from_str(&implicit_upd).unwrap();
+        assert_eq!(implicit_cfg.ui.eink, Some(true));
+        assert_eq!(implicit_cfg.ui.bottom_bar, Some(false));
+
+        // 6. Multiline strings containing fake [ui] / bottom_bar lines are ignored
+        let multiline = "\
+[notes]
+text = \"\"\"
+[ui]
+bottom_bar = true
+\"\"\"
+";
+        let ml_upd = upsert_ui_bool_in_toml(multiline, "bottom_bar", false).unwrap();
+        assert!(ml_upd.contains("text = \"\"\"\n[ui]\nbottom_bar = true\n\"\"\""));
+        assert_eq!(
+            toml::from_str::<FileConfig>(&ml_upd).unwrap().ui.bottom_bar,
+            Some(false)
+        );
+
+        // 7. Invalid TOML is refused so broken user files are never clobbered
+        assert!(upsert_ui_bool_in_toml("[ui\nbroken =", "bottom_bar", false).is_err());
+    }
+
+    #[test]
+    fn save_bottom_bar_in_dir_persists_seeds_from_legacy_and_preserves_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "herdr-tui-cfg-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Fresh directory: creates herdr-tui/config.toml and round-trips false -> true
+        let fresh = base.join("fresh");
+        FileConfig::save_bottom_bar_in_dir(&fresh, false).unwrap();
+        assert_eq!(FileConfig::load_from_dir(&fresh).ui.bottom_bar, Some(false));
+        FileConfig::save_bottom_bar_in_dir(&fresh, true).unwrap();
+        assert_eq!(FileConfig::load_from_dir(&fresh).ui.bottom_bar, Some(true));
+
+        // 2. Legacy herdr/config.toml present: seeds herdr-tui/config.toml without mutating legacy
+        let legacy_dir = base.join("legacy");
+        let legacy_file = legacy_dir.join("herdr/config.toml");
+        std::fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
+        let legacy_src = "# classic config\n[keys]\nprefix = \"ctrl+a\"\n";
+        std::fs::write(&legacy_file, legacy_src).unwrap();
+
+        FileConfig::save_bottom_bar_in_dir(&legacy_dir, false).unwrap();
+        let loaded = FileConfig::load_from_dir(&legacy_dir);
+        assert_eq!(loaded.keys.prefix.as_deref(), Some("ctrl+a"));
+        assert_eq!(loaded.ui.bottom_bar, Some(false));
+        assert_eq!(std::fs::read_to_string(&legacy_file).unwrap(), legacy_src);
+
+        // 3. Corrupt primary config.toml returns error and is NOT overwritten
+        let broken_dir = base.join("broken");
+        let broken_file = broken_dir.join("herdr-tui/config.toml");
+        std::fs::create_dir_all(broken_file.parent().unwrap()).unwrap();
+        std::fs::write(&broken_file, "[ui\nbroken =").unwrap();
+        assert!(FileConfig::save_bottom_bar_in_dir(&broken_dir, false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&broken_file).unwrap(),
+            "[ui\nbroken ="
+        );
+
+        // 4. Writable symlink is preserved while canonical target is updated atomically
+        #[cfg(unix)]
+        {
+            let sym_dir = base.join("sym");
+            let dotfiles = base.join("dotfiles");
+            std::fs::create_dir_all(sym_dir.join("herdr-tui")).unwrap();
+            std::fs::create_dir_all(&dotfiles).unwrap();
+            let real_cfg = dotfiles.join("config.toml");
+            std::fs::write(&real_cfg, "[ui]\nbottom_bar = true\n").unwrap();
+            let link_cfg = sym_dir.join("herdr-tui/config.toml");
+            std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+
+            FileConfig::save_bottom_bar_in_dir(&sym_dir, false).unwrap();
+            assert!(std::fs::symlink_metadata(&link_cfg)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                FileConfig::load_from_dir(&sym_dir).ui.bottom_bar,
+                Some(false)
+            );
+            assert!(std::fs::read_to_string(&real_cfg)
+                .unwrap()
+                .contains("bottom_bar = false"));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

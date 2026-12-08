@@ -108,7 +108,7 @@ mkdir -p ~/.local/bin && install -m 755 target/release/hct ~/.local/bin/hct
 | `--eink-color` / `--no-eink-color` | 开启或关闭 Kaleido 彩墨点缀模式（会自动开启 `-e`） |
 | `--eink-interval-ms <毫秒>` | 墨水屏模式下的被动输出合并间隔（默认 `250`，上限 `2000`） |
 | `--compact` / `--no-compact` | 开启或关闭清爽模式（将连续 AI 思考与工具步骤原位折叠为 1 行走马灯） |
-| `--bottom-bar` / `--no-bottom-bar` | 显示或隐藏底部单行状态/配额栏，隐藏后可多腾出 1 行终端高度（随时用 `^b u` 切换；隐藏时上翻历史会自动在右下角浮现 `▼ BOT (+N)` 与 `✓ Copied` 角标，不触发重排） |
+| `--bottom-bar` / `--no-bottom-bar` | 显示或隐藏底部单行状态/配额栏，隐藏后可多腾出 1 行终端高度（随时用 `^b u` 切换并自动写入 `config.toml` 记住上次状态；隐藏时上翻历史会自动在右下角浮现 `▼ BOT (+N)` 与 `✓ Copied` 角标，不触发重排） |
 | `--allow-nested` / `--no-allow-nested` | 允许或禁止在 `hc`、`herdr`、`tmux`、`zellij`、`screen` 内嵌套运行 |
 | `--version` | 查看当前安装版本号 |
 | `agy-bridge install` / `uninstall` / `status` | 可选接入 Antigravity 官方 `title` 钩子的本地快照桥接，获得精确剩余配额与上下文上限（不改动 `statusLine`，未启用时自动回退本地日志统计） |
