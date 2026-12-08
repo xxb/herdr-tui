@@ -29,16 +29,19 @@ use crate::timestamps::{
 };
 use crate::ui::{
     build_compact_eink_screen_snapshot, capture_eink_screen_snapshot_with_timestamps,
-    collect_fuzzy_items, collect_overview_items, compute_terminal_rect, find_hit_target,
-    is_active_tab_agent, is_in_rect, is_on_dpad_disc, overview_selection_after_query_change,
-    overview_selection_for_index, reader_body_metrics, reader_initial_scroll,
-    render_ui_with_compact, resolve_dpad_disc_rect, resolve_fuzzy_selection,
-    resolve_mod_cross_rect, resolve_overview_selection, scan_viewport_initial_code_fence,
-    vt_live_row_start, EinkScreenSnapshot, HitRegion, HitTarget, Modal, OverviewItem,
-    OverviewSelection, PromptKind, TerminalSelection,
+    collect_fuzzy_items, collect_overview_items, compute_terminal_rect_with_bottom_bar,
+    find_hit_target, is_active_tab_agent, is_in_rect, is_on_dpad_disc,
+    overview_selection_after_query_change, overview_selection_for_index, reader_body_metrics,
+    reader_initial_scroll, render_ui_with_compact_and_bottom_bar, resolve_dpad_disc_rect,
+    resolve_fuzzy_selection, resolve_mod_cross_rect, resolve_overview_selection,
+    scan_viewport_initial_code_fence, vt_live_row_start, EinkScreenSnapshot, HitRegion, HitTarget,
+    Modal, OverviewItem, OverviewSelection, PromptKind, TerminalSelection,
 };
 #[cfg(test)]
-use crate::ui::{capture_eink_screen_snapshot, capture_eink_screen_snapshot_with_color_and_fence};
+use crate::ui::{
+    capture_eink_screen_snapshot, capture_eink_screen_snapshot_with_color_and_fence,
+    compute_terminal_rect,
+};
 use crate::usage::UsageTracker;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -281,6 +284,14 @@ struct Cli {
     #[arg(long, conflicts_with = "compact")]
     no_compact: bool,
 
+    /// Show the 1-row bottom quota/status bar (overrides `ui.bottom_bar = false` or `HCT_BOTTOM_BAR=0`)
+    #[arg(long)]
+    bottom_bar: bool,
+
+    /// Hide the 1-row bottom quota/status bar to reclaim 1 terminal row (toggle anytime with `^b u`)
+    #[arg(long, conflicts_with = "bottom_bar")]
+    no_bottom_bar: bool,
+
     #[command(subcommand)]
     command: Option<CliCommand>,
 }
@@ -342,6 +353,35 @@ where
         }
     }
     false
+}
+
+fn resolve_bottom_bar_mode<F>(
+    cli_bottom_bar: bool,
+    cli_no_bottom_bar: bool,
+    cfg_bottom_bar: Option<bool>,
+    mut get_env: F,
+) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if cli_bottom_bar {
+        return true;
+    }
+    if cli_no_bottom_bar {
+        return false;
+    }
+    if let Some(v) = cfg_bottom_bar {
+        return v;
+    }
+    if let Some(raw) = get_env("HCT_BOTTOM_BAR") {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        match trimmed.as_str() {
+            "1" | "true" | "yes" | "on" => return true,
+            "0" | "false" | "no" | "off" => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 fn resolve_eink_color_mode<F>(
@@ -3131,6 +3171,12 @@ fn main() -> Result<()> {
         file_cfg.ui.compact,
         read_env_lossy,
     );
+    let show_bottom_bar = resolve_bottom_bar_mode(
+        cli.bottom_bar,
+        cli.no_bottom_bar,
+        file_cfg.ui.bottom_bar,
+        read_env_lossy,
+    );
     let (in_tmux, in_screen) = detect_multiplexer_env();
     let herdr_session = resolve_herdr_session(cli.session.as_deref(), read_env_lossy);
     let connect_session = connect_session_arg(cli.session.as_deref(), herdr_session.as_deref());
@@ -3218,6 +3264,7 @@ fn main() -> Result<()> {
         eink_color,
         eink_interval,
         compact_mode,
+        show_bottom_bar,
         keyboard_enhancement,
         &mut session_reporter,
     );
@@ -3707,6 +3754,7 @@ fn execute_action_full(
     pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
 ) -> Result<bool> {
     let mut dummy_compact = false;
+    let mut dummy_bottom_bar = true;
     execute_action_full_with_timestamps(
         action,
         core,
@@ -3721,6 +3769,7 @@ fn execute_action_full(
         eink_mode,
         eink_color,
         &mut dummy_compact,
+        &mut dummy_bottom_bar,
         force_clear,
         pending_reader_rpc,
         None,
@@ -3742,6 +3791,7 @@ fn execute_action_full_with_timestamps(
     eink_mode: &mut bool,
     eink_color: &mut bool,
     compact_mode: &mut bool,
+    show_bottom_bar: &mut bool,
     force_clear: &mut bool,
     pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
     reply_timestamps: Option<&ReplyTimestampStore>,
@@ -3870,6 +3920,10 @@ fn execute_action_full_with_timestamps(
             if *eink_mode {
                 *force_clear = true;
             }
+        }
+        Action::ToggleBottomBar => {
+            *show_bottom_bar = !*show_bottom_bar;
+            *force_clear = true;
         }
         Action::RedrawScreen => {
             *force_clear = true;
@@ -4705,6 +4759,7 @@ struct PendingPtyResize {
     due: Instant,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn handle_resize_event(
     w: u16,
@@ -4715,6 +4770,49 @@ fn handle_resize_event(
     sidebar_open: &mut bool,
     sidebar_width: u16,
     touch_mode: bool,
+    page_tap: &mut Option<PendingPageTurnTap>,
+    reader_drag: &mut Option<u16>,
+    modal: &mut Modal,
+    attached_map: &mut BTreeMap<String, AttachedTerminal>,
+    active_addr: Option<&str>,
+    pending_pty_resize: &mut Option<PendingPtyResize>,
+    need_sync_terminals: &mut bool,
+    force_clear: &mut bool,
+    dirty: &mut bool,
+) {
+    handle_resize_event_with_bottom_bar(
+        w,
+        h,
+        now,
+        cur_size,
+        mobile_threshold,
+        sidebar_open,
+        sidebar_width,
+        touch_mode,
+        true,
+        page_tap,
+        reader_drag,
+        modal,
+        attached_map,
+        active_addr,
+        pending_pty_resize,
+        need_sync_terminals,
+        force_clear,
+        dirty,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_resize_event_with_bottom_bar(
+    w: u16,
+    h: u16,
+    now: Instant,
+    cur_size: &mut (u16, u16),
+    mobile_threshold: u16,
+    sidebar_open: &mut bool,
+    sidebar_width: u16,
+    touch_mode: bool,
+    show_bottom_bar: bool,
     page_tap: &mut Option<PendingPageTurnTap>,
     reader_drag: &mut Option<u16>,
     modal: &mut Modal,
@@ -4736,7 +4834,13 @@ fn handle_resize_event(
     *reader_drag = None;
     let new_area = Rect::new(0, 0, w, h);
     clamp_reader_scroll_on_resize(modal, new_area);
-    let new_term_rect = compute_terminal_rect(new_area, *sidebar_open, sidebar_width, touch_mode);
+    let new_term_rect = compute_terminal_rect_with_bottom_bar(
+        new_area,
+        *sidebar_open,
+        sidebar_width,
+        touch_mode,
+        show_bottom_bar,
+    );
     let new_cols = new_term_rect.width.max(1);
     let new_rows = new_term_rect.height.max(1);
     if let Some(att) = active_addr.and_then(|a| attached_map.get_mut(a)) {
@@ -4773,6 +4877,7 @@ fn handle_resize_event(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn flush_due_pty_resize(
     core: &CoreClient,
@@ -4793,6 +4898,49 @@ fn flush_due_pty_resize(
     pty_dirty: &mut bool,
     pty_pacer: &mut PtyOutputPacer,
 ) {
+    flush_due_pty_resize_with_bottom_bar(
+        core,
+        world,
+        attached_map,
+        active_addr,
+        now,
+        cur_size,
+        sidebar_open,
+        sidebar_width,
+        touch_mode,
+        true,
+        modal,
+        prev_term_rect,
+        pending_pty_resize,
+        need_sync_terminals,
+        force_clear,
+        dirty,
+        pty_dirty,
+        pty_pacer,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_due_pty_resize_with_bottom_bar(
+    core: &CoreClient,
+    world: &mut World,
+    attached_map: &mut BTreeMap<String, AttachedTerminal>,
+    active_addr: Option<&str>,
+    now: Instant,
+    cur_size: (u16, u16),
+    sidebar_open: bool,
+    sidebar_width: u16,
+    touch_mode: bool,
+    show_bottom_bar: bool,
+    modal: &Modal,
+    prev_term_rect: &mut Rect,
+    pending_pty_resize: &mut Option<PendingPtyResize>,
+    need_sync_terminals: &mut bool,
+    force_clear: &mut bool,
+    dirty: &mut bool,
+    pty_dirty: &mut bool,
+    pty_pacer: &mut PtyOutputPacer,
+) {
     let Some(pending) = *pending_pty_resize else {
         return;
     };
@@ -4800,11 +4948,12 @@ fn flush_due_pty_resize(
         return;
     }
     *pending_pty_resize = None;
-    let cur_term_rect = compute_terminal_rect(
+    let cur_term_rect = compute_terminal_rect_with_bottom_bar(
         Rect::new(0, 0, cur_size.0, cur_size.1),
         sidebar_open,
         sidebar_width,
         touch_mode,
+        show_bottom_bar,
     );
     *prev_term_rect = cur_term_rect;
     let cols = if cur_term_rect.width > 0 {
@@ -5188,6 +5337,7 @@ fn run_app(
     eink_color: bool,
     eink_interval: Duration,
     compact_mode: bool,
+    show_bottom_bar: bool,
     keyboard_enhancement: bool,
     session_reporter: &mut OuterSessionReporter,
 ) -> Result<()> {
@@ -5208,6 +5358,7 @@ fn run_app(
         eink_color,
         eink_interval,
         compact_mode,
+        show_bottom_bar,
         keyboard_enhancement,
         session_reporter,
         &mut attached_map,
@@ -5238,6 +5389,7 @@ fn run_app_loop(
     mut eink_color: bool,
     eink_interval: Duration,
     mut compact_mode: bool,
+    mut show_bottom_bar: bool,
     keyboard_enhancement: bool,
     session_reporter: &mut OuterSessionReporter,
     attached_map: &mut BTreeMap<String, AttachedTerminal>,
@@ -5328,11 +5480,12 @@ fn run_app_loop(
             &mut pty_pacer,
         );
         if pending_pty_resize.is_none() {
-            let cur_term_rect = compute_terminal_rect(
+            let cur_term_rect = compute_terminal_rect_with_bottom_bar(
                 Rect::new(0, 0, cur_size.0, cur_size.1),
                 *sidebar_open,
                 sidebar_width,
                 touch_mode,
+                show_bottom_bar,
             );
             unlock_height_locked_active_pty(
                 core,
@@ -5349,7 +5502,7 @@ fn run_app_loop(
                 false,
             );
         }
-        flush_due_pty_resize(
+        flush_due_pty_resize_with_bottom_bar(
             core,
             world,
             attached_map,
@@ -5359,6 +5512,7 @@ fn run_app_loop(
             *sidebar_open,
             sidebar_width,
             touch_mode,
+            show_bottom_bar,
             &modal,
             &mut prev_term_rect,
             &mut pending_pty_resize,
@@ -5377,7 +5531,13 @@ fn run_app_loop(
 
         let area_size = cur_size;
         let area = Rect::new(0, 0, area_size.0, area_size.1);
-        let term_rect = compute_terminal_rect(area, *sidebar_open, sidebar_width, touch_mode);
+        let term_rect = compute_terminal_rect_with_bottom_bar(
+            area,
+            *sidebar_open,
+            sidebar_width,
+            touch_mode,
+            show_bottom_bar,
+        );
         if pending_pty_resize.is_none() && term_rect != prev_term_rect {
             prev_term_rect = term_rect;
             need_sync_terminals = true;
@@ -5610,11 +5770,12 @@ fn run_app_loop(
                             &mut pty_pacer,
                         );
                         if pending_pty_resize.is_none() {
-                            let cur_term_rect = compute_terminal_rect(
+                            let cur_term_rect = compute_terminal_rect_with_bottom_bar(
                                 Rect::new(0, 0, cur_size.0, cur_size.1),
                                 *sidebar_open,
                                 sidebar_width,
                                 touch_mode,
+                                show_bottom_bar,
                             );
                             unlock_height_locked_active_pty(
                                 core,
@@ -5631,7 +5792,7 @@ fn run_app_loop(
                                 false,
                             );
                         }
-                        flush_due_pty_resize(
+                        flush_due_pty_resize_with_bottom_bar(
                             core,
                             world,
                             attached_map,
@@ -5641,6 +5802,7 @@ fn run_app_loop(
                             *sidebar_open,
                             sidebar_width,
                             touch_mode,
+                            show_bottom_bar,
                             &modal,
                             &mut prev_term_rect,
                             &mut pending_pty_resize,
@@ -5715,11 +5877,12 @@ fn run_app_loop(
                             selection_vt_seq = None;
                         }
                         let unlocked_height_lock = if is_active && pending_pty_resize.is_none() {
-                            let cur_term_rect = compute_terminal_rect(
+                            let cur_term_rect = compute_terminal_rect_with_bottom_bar(
                                 Rect::new(0, 0, cur_size.0, cur_size.1),
                                 *sidebar_open,
                                 sidebar_width,
                                 touch_mode,
+                                show_bottom_bar,
                             );
                             unlock_height_locked_active_pty(
                                 core,
@@ -5842,7 +6005,7 @@ fn run_app_loop(
                                 selection_vt_seq = None;
                                 selection_row_start = 0;
                             }
-                            handle_resize_event(
+                            handle_resize_event_with_bottom_bar(
                                 w,
                                 h,
                                 Instant::now(),
@@ -5851,6 +6014,7 @@ fn run_app_loop(
                                 sidebar_open,
                                 sidebar_width,
                                 touch_mode,
+                                show_bottom_bar,
                                 &mut page_tap,
                                 &mut reader_drag,
                                 &mut modal,
@@ -6019,6 +6183,7 @@ fn run_app_loop(
                                             alt_active = false;
                                             let prev_eink = (eink_mode, eink_color);
                                             let prev_compact = compact_mode;
+                                            let prev_bottom_bar = show_bottom_bar;
                                             let mut action_force_clear = false;
                                             if execute_action_full_with_timestamps(
                                                 act,
@@ -6034,6 +6199,7 @@ fn run_app_loop(
                                                 &mut eink_mode,
                                                 &mut eink_color,
                                                 &mut compact_mode,
+                                                &mut show_bottom_bar,
                                                 &mut action_force_clear,
                                                 Some(&mut pending_reader_rpc),
                                                 Some(&reply_timestamps),
@@ -6045,17 +6211,30 @@ fn run_app_loop(
                                                 );
                                                 return Ok(());
                                             }
-                                            if compact_mode != prev_compact {
+                                            if compact_mode != prev_compact
+                                                || show_bottom_bar != prev_bottom_bar
+                                            {
                                                 selection = None;
                                                 selection_screen = None;
                                                 selection_vt_seq = None;
                                                 selection_compact_view = None;
+                                                if show_bottom_bar != prev_bottom_bar {
+                                                    pending_pty_resize = None;
+                                                }
                                             }
                                             if action_force_clear {
                                                 force_clear = true;
-                                                pending_redraw_unlock |=
-                                                    (eink_mode, eink_color, compact_mode)
-                                                        == (prev_eink.0, prev_eink.1, prev_compact);
+                                                pending_redraw_unlock |= (
+                                                    eink_mode,
+                                                    eink_color,
+                                                    compact_mode,
+                                                    show_bottom_bar,
+                                                ) == (
+                                                    prev_eink.0,
+                                                    prev_eink.1,
+                                                    prev_compact,
+                                                    prev_bottom_bar,
+                                                );
                                             }
                                             dirty = true;
                                         }
@@ -6202,6 +6381,7 @@ fn run_app_loop(
                                         HitTarget::SendKey(kev) => {
                                             let prev_eink = (eink_mode, eink_color);
                                             let prev_compact = compact_mode;
+                                            let prev_bottom_bar = show_bottom_bar;
                                             let mut action_force_clear = false;
                                             match handle_key_event_full_with_timestamps(
                                                 kev,
@@ -6220,6 +6400,7 @@ fn run_app_loop(
                                                 &mut eink_mode,
                                                 &mut eink_color,
                                                 &mut compact_mode,
+                                                &mut show_bottom_bar,
                                                 &mut action_force_clear,
                                                 Some(&mut pending_reader_rpc),
                                                 Some(&reply_timestamps),
@@ -6235,18 +6416,31 @@ fn run_app_loop(
                                                 KeyOutcome::UiChanged => dirty = true,
                                                 KeyOutcome::ForwardedToPty => {}
                                             }
-                                            if compact_mode != prev_compact {
+                                            if compact_mode != prev_compact
+                                                || show_bottom_bar != prev_bottom_bar
+                                            {
                                                 selection = None;
                                                 selection_screen = None;
                                                 selection_vt_seq = None;
                                                 selection_compact_view = None;
+                                                if show_bottom_bar != prev_bottom_bar {
+                                                    pending_pty_resize = None;
+                                                }
                                                 dirty = true;
                                             }
                                             if action_force_clear {
                                                 force_clear = true;
-                                                pending_redraw_unlock |=
-                                                    (eink_mode, eink_color, compact_mode)
-                                                        == (prev_eink.0, prev_eink.1, prev_compact);
+                                                pending_redraw_unlock |= (
+                                                    eink_mode,
+                                                    eink_color,
+                                                    compact_mode,
+                                                    show_bottom_bar,
+                                                ) == (
+                                                    prev_eink.0,
+                                                    prev_eink.1,
+                                                    prev_compact,
+                                                    prev_bottom_bar,
+                                                );
                                             }
                                         }
                                     }
@@ -6497,6 +6691,7 @@ fn run_app_loop(
                                             Some(HitTarget::SendKey(kev)) => {
                                                 let prev_eink = (eink_mode, eink_color);
                                                 let prev_compact = compact_mode;
+                                                let prev_bottom_bar = show_bottom_bar;
                                                 let mut action_force_clear = false;
                                                 match handle_key_event_full_with_timestamps(
                                                     kev,
@@ -6515,6 +6710,7 @@ fn run_app_loop(
                                                     &mut eink_mode,
                                                     &mut eink_color,
                                                     &mut compact_mode,
+                                                    &mut show_bottom_bar,
                                                     &mut action_force_clear,
                                                     Some(&mut pending_reader_rpc),
                                                     Some(&reply_timestamps),
@@ -6530,22 +6726,31 @@ fn run_app_loop(
                                                     KeyOutcome::UiChanged => dirty = true,
                                                     KeyOutcome::ForwardedToPty => {}
                                                 }
-                                                if compact_mode != prev_compact {
+                                                if compact_mode != prev_compact
+                                                    || show_bottom_bar != prev_bottom_bar
+                                                {
                                                     selection = None;
                                                     selection_screen = None;
                                                     selection_vt_seq = None;
                                                     selection_compact_view = None;
+                                                    if show_bottom_bar != prev_bottom_bar {
+                                                        pending_pty_resize = None;
+                                                    }
                                                     dirty = true;
                                                 }
                                                 if action_force_clear {
                                                     force_clear = true;
-                                                    pending_redraw_unlock |=
-                                                        (eink_mode, eink_color, compact_mode)
-                                                            == (
-                                                                prev_eink.0,
-                                                                prev_eink.1,
-                                                                prev_compact,
-                                                            );
+                                                    pending_redraw_unlock |= (
+                                                        eink_mode,
+                                                        eink_color,
+                                                        compact_mode,
+                                                        show_bottom_bar,
+                                                    ) == (
+                                                        prev_eink.0,
+                                                        prev_eink.1,
+                                                        prev_compact,
+                                                        prev_bottom_bar,
+                                                    );
                                                 }
                                             }
                                             _ => {}
@@ -6996,6 +7201,7 @@ fn run_app_loop(
                             }
                             let prev_eink = (eink_mode, eink_color);
                             let prev_compact = compact_mode;
+                            let prev_bottom_bar = show_bottom_bar;
                             let mut action_force_clear = false;
                             match handle_key_event_full_with_timestamps(
                                 kev,
@@ -7014,6 +7220,7 @@ fn run_app_loop(
                                 &mut eink_mode,
                                 &mut eink_color,
                                 &mut compact_mode,
+                                &mut show_bottom_bar,
                                 &mut action_force_clear,
                                 Some(&mut pending_reader_rpc),
                                 Some(&reply_timestamps),
@@ -7031,27 +7238,37 @@ fn run_app_loop(
                                 }
                                 KeyOutcome::ForwardedToPty => {}
                             }
-                            if compact_mode != prev_compact {
+                            if compact_mode != prev_compact || show_bottom_bar != prev_bottom_bar {
                                 selection = None;
                                 selection_screen = None;
                                 selection_vt_seq = None;
                                 selection_compact_view = None;
+                                if show_bottom_bar != prev_bottom_bar {
+                                    pending_pty_resize = None;
+                                }
                                 dirty = true;
                             }
                             if action_force_clear {
                                 force_clear = true;
-                                pending_redraw_unlock |= (eink_mode, eink_color, compact_mode)
-                                    == (prev_eink.0, prev_eink.1, prev_compact);
+                                pending_redraw_unlock |=
+                                    (eink_mode, eink_color, compact_mode, show_bottom_bar)
+                                        == (
+                                            prev_eink.0,
+                                            prev_eink.1,
+                                            prev_compact,
+                                            prev_bottom_bar,
+                                        );
                             }
                         }
                         _ => {}
                     }
 
-                    let cur_term_rect = compute_terminal_rect(
+                    let cur_term_rect = compute_terminal_rect_with_bottom_bar(
                         Rect::new(0, 0, cur_size.0, cur_size.1),
                         *sidebar_open,
                         sidebar_width,
                         touch_mode,
+                        show_bottom_bar,
                     );
                     if pending_redraw_unlock && pending_pty_resize.is_none() {
                         unlock_height_locked_active_pty(
@@ -7455,7 +7672,7 @@ fn run_app_loop(
             let mut geom_eink_snapshot = None;
             let mut geom_hidden_cursor_pos = None;
             terminal.draw(|f| {
-                let geom = render_ui_with_compact(
+                let geom = render_ui_with_compact_and_bottom_bar(
                     f,
                     world,
                     scr_ref,
@@ -7482,6 +7699,7 @@ fn run_app_loop(
                     &last_reply_candidates,
                     compact_mode,
                     effective_compact_view,
+                    show_bottom_bar,
                 );
                 last_hits = geom.hits;
                 last_mod_rect = geom.mod_rect;
@@ -7526,6 +7744,7 @@ fn handle_shortcut_in_tab_overview_with_timestamps(
     eink_mode: &mut bool,
     eink_color: &mut bool,
     compact_mode: &mut bool,
+    show_bottom_bar: &mut bool,
     force_clear: &mut bool,
     mut pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
     reply_timestamps: Option<&ReplyTimestampStore>,
@@ -7560,6 +7779,7 @@ fn handle_shortcut_in_tab_overview_with_timestamps(
                     eink_mode,
                     eink_color,
                     compact_mode,
+                    show_bottom_bar,
                     force_clear,
                     pending_reader_rpc.as_deref_mut(),
                     reply_timestamps,
@@ -7577,6 +7797,7 @@ fn handle_shortcut_in_tab_overview_with_timestamps(
                     | Action::ToggleEink
                     | Action::ToggleEinkColor
                     | Action::ToggleCompact
+                    | Action::ToggleBottomBar
                     | Action::RedrawScreen
             ) {
                 *modal = Modal::None;
@@ -7595,6 +7816,7 @@ fn handle_shortcut_in_tab_overview_with_timestamps(
                 eink_mode,
                 eink_color,
                 compact_mode,
+                show_bottom_bar,
                 force_clear,
                 pending_reader_rpc,
                 reply_timestamps,
@@ -7707,6 +7929,7 @@ fn handle_key_event_full(
     pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
 ) -> Result<KeyOutcome> {
     let mut dummy_compact = false;
+    let mut dummy_bottom_bar = true;
     handle_key_event_full_with_timestamps(
         kev,
         core,
@@ -7724,6 +7947,7 @@ fn handle_key_event_full(
         eink_mode,
         eink_color,
         &mut dummy_compact,
+        &mut dummy_bottom_bar,
         force_clear,
         pending_reader_rpc,
         None,
@@ -7748,6 +7972,7 @@ fn handle_key_event_full_with_timestamps(
     eink_mode: &mut bool,
     eink_color: &mut bool,
     compact_mode: &mut bool,
+    show_bottom_bar: &mut bool,
     force_clear: &mut bool,
     mut pending_reader_rpc: Option<&mut Option<PendingReaderRpc>>,
     reply_timestamps: Option<&ReplyTimestampStore>,
@@ -7907,6 +8132,7 @@ fn handle_key_event_full_with_timestamps(
                     eink_mode,
                     eink_color,
                     compact_mode,
+                    show_bottom_bar,
                     force_clear,
                     pending_reader_rpc,
                     reply_timestamps,
@@ -7924,6 +8150,7 @@ fn handle_key_event_full_with_timestamps(
                         | Action::ToggleEink
                         | Action::ToggleEinkColor
                         | Action::ToggleCompact
+                        | Action::ToggleBottomBar
                         | Action::RedrawScreen
                 ) {
                     *modal = Modal::None;
@@ -7961,6 +8188,7 @@ fn handle_key_event_full_with_timestamps(
                 eink_mode,
                 eink_color,
                 compact_mode,
+                show_bottom_bar,
                 force_clear,
                 pending_reader_rpc,
                 reply_timestamps,
@@ -8043,6 +8271,7 @@ fn handle_key_event_full_with_timestamps(
                     eink_mode,
                     eink_color,
                     compact_mode,
+                    show_bottom_bar,
                     force_clear,
                     pending_reader_rpc,
                     reply_timestamps,
@@ -8171,6 +8400,7 @@ fn handle_key_event_full_with_timestamps(
                     eink_mode,
                     eink_color,
                     compact_mode,
+                    show_bottom_bar,
                     force_clear,
                     pending_reader_rpc,
                     reply_timestamps,
@@ -8284,6 +8514,7 @@ fn handle_key_event_full_with_timestamps(
             eink_mode,
             eink_color,
             compact_mode,
+            show_bottom_bar,
             force_clear,
             pending_reader_rpc,
             reply_timestamps,
@@ -10458,6 +10689,59 @@ mod tests {
     }
 
     #[test]
+    fn resolve_bottom_bar_mode_respects_cli_config_and_env_precedence() {
+        let env_map = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+
+        // Defaults to true when nothing is set
+        assert!(resolve_bottom_bar_mode(false, false, None, env_map(&[])));
+        // CLI flags override config and env
+        assert!(!resolve_bottom_bar_mode(
+            false,
+            true,
+            Some(true),
+            env_map(&[("HCT_BOTTOM_BAR", "1")])
+        ));
+        assert!(resolve_bottom_bar_mode(
+            true,
+            false,
+            Some(false),
+            env_map(&[("HCT_BOTTOM_BAR", "0")])
+        ));
+        // Config overrides env
+        assert!(!resolve_bottom_bar_mode(
+            false,
+            false,
+            Some(false),
+            env_map(&[("HCT_BOTTOM_BAR", "1")])
+        ));
+        assert!(resolve_bottom_bar_mode(
+            false,
+            false,
+            Some(true),
+            env_map(&[("HCT_BOTTOM_BAR", "0")])
+        ));
+        // Env var parses booleans
+        assert!(!resolve_bottom_bar_mode(
+            false,
+            false,
+            None,
+            env_map(&[("HCT_BOTTOM_BAR", "off")])
+        ));
+        assert!(resolve_bottom_bar_mode(
+            false,
+            false,
+            None,
+            env_map(&[("HCT_BOTTOM_BAR", "yes")])
+        ));
+    }
+
+    #[test]
     fn resolve_eink_mode_respects_cli_config_and_env_precedence() {
         let env_map = |pairs: &[(&str, &str)]| {
             let pairs: Vec<(String, String)> = pairs
@@ -10908,6 +11192,7 @@ mod tests {
         let mut eink_mode = true;
         let mut eink_color = false;
         let mut compact_mode = false;
+        let mut show_bottom_bar = true;
         let mut force_clear = false;
 
         // `^b z` toggles compact_mode while keeping Help modal open
@@ -10931,6 +11216,7 @@ mod tests {
                 &mut eink_mode,
                 &mut eink_color,
                 &mut compact_mode,
+                &mut show_bottom_bar,
                 &mut force_clear,
                 None,
                 None,
@@ -10945,10 +11231,47 @@ mod tests {
         );
         assert!(matches!(modal, Modal::Help));
 
+        // `^b u` toggles show_bottom_bar while keeping Help modal open
+        force_clear = false;
+        let u_key = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE);
+        for kev in [ctrl_b, u_key] {
+            let out = handle_key_event_full_with_timestamps(
+                kev,
+                &core,
+                &mut world,
+                None,
+                "ctrl+b",
+                &mut sidebar_open,
+                &mut prefix_active,
+                &mut ctrl_active,
+                &mut alt_active,
+                &mut scrollback_offset,
+                &mut modal,
+                term_rect,
+                term_rect,
+                &mut eink_mode,
+                &mut eink_color,
+                &mut compact_mode,
+                &mut show_bottom_bar,
+                &mut force_clear,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(out, KeyOutcome::UiChanged);
+        }
+        assert!(!show_bottom_bar);
+        assert!(
+            force_clear,
+            "ToggleBottomBar should request force_clear to cleanly reclaim/restore the bottom row"
+        );
+        assert!(matches!(modal, Modal::Help));
+
         // ToggleCompact in Normal mode does NOT set force_clear
         let mut normal_eink = false;
         let mut normal_force_clear = false;
         let mut normal_compact = true;
+        let mut normal_bottom_bar = true;
         execute_action_full_with_timestamps(
             Action::ToggleCompact,
             &core,
@@ -10963,6 +11286,7 @@ mod tests {
             &mut normal_eink,
             &mut eink_color,
             &mut normal_compact,
+            &mut normal_bottom_bar,
             &mut normal_force_clear,
             None,
             None,

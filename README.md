@@ -108,6 +108,7 @@ mkdir -p ~/.local/bin && install -m 755 target/release/hct ~/.local/bin/hct
 | `--eink-color` / `--no-eink-color` | Enable or disable Kaleido color E-Ink accents (implies `-e`) |
 | `--eink-interval-ms <ms>` | Frame coalescing interval in E-Ink mode (default `250`, max `2000`) |
 | `--compact` / `--no-compact` | Fold contiguous AI process/tool rows into 1 in-place ticker row |
+| `--bottom-bar` / `--no-bottom-bar` | Show or hide the 1-row bottom quota/status bar to reclaim 1 terminal row (toggle anytime with `^b u`) |
 | `--allow-nested` / `--no-allow-nested` | Allow or block launching inside `hc`, `herdr`, `tmux`, `zellij`, or `screen` |
 | `--version` | Print installed version |
 | `agy-bridge install` / `uninstall` / `status` | Opt-in local snapshot bridge via Antigravity CLI's official `title` hook for exact remaining quota & context window (leaves `statusLine` untouched; falls back to local logs when off) |
@@ -124,6 +125,7 @@ eink = false
 eink_color = false
 eink_interval_ms = 250
 compact = false
+bottom_bar = true
 allow_nested = false
 ```
 
@@ -156,6 +158,7 @@ Default prefix is `Ctrl+b` (written `^b` below). Tap `[ ? ]` in the top-right co
 | Built-In Reader | `^b v` | Tap `[ 📖 Reader ]` in `[ ? ]` (`c`/`f`/`Tab` Clean/Full, `r` refresh, `l` latest) |
 | E-Ink / Kaleido Mode | `^b e` / `^b E` | Tap in `[ ? ]` |
 | Compact Process Mode | `^b z` | Tap `[ ≡ Compact ]` in `[ ? ]` |
+| Toggle Bottom Status Bar | `^b u` | Tap `[ ▬ BotBar ]` in `[ ? ]` |
 | Clean Redraw | `^b r` | Tap `[ ↻ Redraw ]` in `[ ? ]` |
 
 ### Session & Help
