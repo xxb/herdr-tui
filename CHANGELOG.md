@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/xxb/herdr-tui/compare/v0.19.1...v0.20.0) (2026-12-08)
+
+
+### Features
+
+* **usage:** add opt-in Antigravity official title hook snapshot bridge ([#137](https://github.com/xxb/herdr-tui/issues/137)) ([6a79050](https://github.com/xxb/herdr-tui/commit/6a790502cb780b950d84365b53ce10d27c61b07e))
+
 ## [0.19.1](https://github.com/xxb/herdr-tui/compare/v0.19.0...v0.19.1) (2026-12-06)
 
 
