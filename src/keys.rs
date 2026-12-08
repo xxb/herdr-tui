@@ -25,6 +25,7 @@ pub enum Action {
     ToggleEink,
     ToggleEinkColor,
     ToggleCompact,
+    ToggleBottomBar,
     RedrawScreen,
     OpenBookReader,
     PageUp,
@@ -68,6 +69,7 @@ pub struct UiFileConfig {
     pub eink_color: Option<bool>,
     pub eink_interval_ms: Option<u64>,
     pub compact: Option<bool>,
+    pub bottom_bar: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -193,6 +195,7 @@ pub fn match_prefix_action(ev: &KeyEvent, prefix_spec: &str) -> Option<Action> {
         KeyCode::Char('e') => Some(Action::ToggleEink),
         KeyCode::Char('E') => Some(Action::ToggleEinkColor),
         KeyCode::Char('z') => Some(Action::ToggleCompact),
+        KeyCode::Char('u') => Some(Action::ToggleBottomBar),
         KeyCode::Char('r') => Some(Action::RedrawScreen),
         KeyCode::Char('v') => Some(Action::OpenBookReader),
         KeyCode::PageUp => Some(Action::PageUp),
@@ -555,6 +558,12 @@ mod tests {
         assert_eq!(
             match_prefix_action(&z_lower, "ctrl+b"),
             Some(Action::ToggleCompact)
+        );
+
+        let u_lower = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE);
+        assert_eq!(
+            match_prefix_action(&u_lower, "ctrl+b"),
+            Some(Action::ToggleBottomBar)
         );
     }
 

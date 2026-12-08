@@ -585,22 +585,37 @@ pub fn top_bar_height(area: Rect, _touch_mode: bool) -> u16 {
     }
 }
 
-pub fn bottom_bar_height(area: Rect, _touch_mode: bool) -> u16 {
-    if area.height >= 3 {
+pub fn bottom_bar_height_with_visibility(
+    area: Rect,
+    _touch_mode: bool,
+    show_bottom_bar: bool,
+) -> u16 {
+    if show_bottom_bar && area.height >= 3 {
         1
     } else {
         0
     }
 }
 
+#[cfg(test)]
 pub fn compute_terminal_rect(
+    area: Rect,
+    sidebar_open: bool,
+    sidebar_width: u16,
+    touch_mode: bool,
+) -> Rect {
+    compute_terminal_rect_with_bottom_bar(area, sidebar_open, sidebar_width, touch_mode, true)
+}
+
+pub fn compute_terminal_rect_with_bottom_bar(
     area: Rect,
     _sidebar_open: bool,
     _sidebar_width: u16,
     touch_mode: bool,
+    show_bottom_bar: bool,
 ) -> Rect {
     let top_h = top_bar_height(area, touch_mode);
-    let bot_h = bottom_bar_height(area, touch_mode);
+    let bot_h = bottom_bar_height_with_visibility(area, touch_mode, show_bottom_bar);
     let body_height = area.height.saturating_sub(top_h + bot_h).max(1);
     Rect {
         x: area.x,
@@ -1098,6 +1113,7 @@ pub fn render_ui_with_timestamps(
     )
 }
 
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_ui_with_compact(
     f: &mut Frame,
@@ -1127,12 +1143,79 @@ pub fn render_ui_with_compact(
     compact_mode: bool,
     compact_view: Option<&crate::compact::CompactVtView>,
 ) -> UiGeometry {
+    render_ui_with_compact_and_bottom_bar(
+        f,
+        world,
+        screen,
+        sidebar_open,
+        sidebar_width,
+        touch_mode,
+        prefix_active,
+        ctrl_active,
+        alt_active,
+        scrollback_offset,
+        selection,
+        copied_flash,
+        modal,
+        mod_pos,
+        mod_dragging,
+        dpad_pos,
+        dpad_dragging,
+        focused_quota,
+        eink_mode,
+        eink_color,
+        initial_in_code_fence,
+        row_start,
+        timestamp_overlays,
+        last_reply_candidates,
+        compact_mode,
+        compact_view,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_ui_with_compact_and_bottom_bar(
+    f: &mut Frame,
+    world: &World,
+    screen: Option<&vt100::Screen>,
+    sidebar_open: bool,
+    sidebar_width: u16,
+    touch_mode: bool,
+    prefix_active: bool,
+    ctrl_active: bool,
+    alt_active: bool,
+    scrollback_offset: usize,
+    selection: Option<&TerminalSelection>,
+    copied_flash: bool,
+    modal: &Modal,
+    mod_pos: Option<(u16, u16)>,
+    mod_dragging: bool,
+    dpad_pos: Option<(u16, u16)>,
+    dpad_dragging: bool,
+    focused_quota: Option<&AgentQuota>,
+    eink_mode: bool,
+    eink_color: bool,
+    initial_in_code_fence: bool,
+    row_start: u16,
+    timestamp_overlays: Option<&[Option<crate::timestamps::VtTimestampOverlay>]>,
+    last_reply_candidates: &[String],
+    compact_mode: bool,
+    compact_view: Option<&crate::compact::CompactVtView>,
+    show_bottom_bar: bool,
+) -> UiGeometry {
     let effective_eink_color = eink_mode && eink_color;
     let area = f.area();
     let mut hits = Vec::new();
     let top_h = top_bar_height(area, touch_mode);
-    let bot_h = bottom_bar_height(area, touch_mode);
-    let term_rect = compute_terminal_rect(area, sidebar_open, sidebar_width, touch_mode);
+    let bot_h = bottom_bar_height_with_visibility(area, touch_mode, show_bottom_bar);
+    let term_rect = compute_terminal_rect_with_bottom_bar(
+        area,
+        sidebar_open,
+        sidebar_width,
+        touch_mode,
+        show_bottom_bar,
+    );
 
     let top_rect = Rect {
         x: area.x,
@@ -1284,29 +1367,31 @@ pub fn render_ui_with_compact(
             effective_eink_color,
             &mut hits,
         );
-        render_bottom_status_bar(
-            f,
-            bottom_rect,
-            if tab_overview_open {
-                None
-            } else {
-                focused_quota
-            },
-            if tab_overview_open {
-                &[]
-            } else {
-                last_reply_candidates
-            },
-            if tab_overview_open {
-                0
-            } else {
-                scrollback_offset
-            },
-            copied_flash,
-            eink_mode,
-            effective_eink_color,
-            &mut hits,
-        );
+        if bot_h > 0 {
+            render_bottom_status_bar(
+                f,
+                bottom_rect,
+                if tab_overview_open {
+                    None
+                } else {
+                    focused_quota
+                },
+                if tab_overview_open {
+                    &[]
+                } else {
+                    last_reply_candidates
+                },
+                if tab_overview_open {
+                    0
+                } else {
+                    scrollback_offset
+                },
+                copied_flash,
+                eink_mode,
+                effective_eink_color,
+                &mut hits,
+            );
+        }
         if matches!(modal, Modal::None) && term_rect.height > 0 {
             space_bounds.and_then(|(sx, send)| {
                 let slop_x = sx.max(term_rect.x);
@@ -1393,6 +1478,7 @@ pub fn render_ui_with_compact(
                 eink_mode,
                 effective_eink_color,
                 compact_mode,
+                show_bottom_bar,
                 &mut hits,
             );
         }
@@ -6642,6 +6728,7 @@ fn render_help_modal(
     eink_mode: bool,
     eink_color: bool,
     compact_mode: bool,
+    show_bottom_bar: bool,
     hits: &mut Vec<HitRegion>,
 ) {
     hits.clear();
@@ -6698,7 +6785,12 @@ fn render_help_modal(
     } else {
         ("  ≡ Compact: OFF", " ≡C:OF ")
     };
-    let quick_actions: [(&str, &str, HitTarget); 19] = [
+    let (bottom_bar_wide, bottom_bar_short) = if show_bottom_bar {
+        ("  ▬ BotBar: ON  ", " ▬B:ON ")
+    } else {
+        ("  ▬ BotBar: OFF ", " ▬B:OF ")
+    };
+    let quick_actions: [(&str, &str, HitTarget); 20] = [
         (
             "  + New Tab     ",
             " +Tab ",
@@ -6775,6 +6867,11 @@ fn render_help_modal(
             HitTarget::TriggerAction(Action::ToggleCompact),
         ),
         (
+            bottom_bar_wide,
+            bottom_bar_short,
+            HitTarget::TriggerAction(Action::ToggleBottomBar),
+        ),
+        (
             "  📖 Reader     ",
             " 📖Read ",
             HitTarget::TriggerAction(Action::OpenBookReader),
@@ -6848,7 +6945,7 @@ fn render_help_modal(
         Line::from("  Page Up / Down           ^b PgUp / PgDn / Shift+PgUp (or in [ ? ])"),
         Line::from("  E-Ink Mode / Redraw      ^b e (E-Ink) / ^b r (clean redraw)"),
         Line::from("  Kaleido Color Accent     ^b E (95% mono + 5% overprint accents)"),
-        Line::from("  Compact Process Mode     ^b z          (fold agent tool chain to 1 line)"),
+        Line::from("  Compact / Bottom Bar     ^b z (compact) / ^b u (toggle bottom bar)"),
         Line::from("  Built-In Reader          ^b v          or  Tap [ 📖 Reader ]"),
         Line::from("  Detach (keep running)    ^b q / ^b d   or  Ctrl+\\ / Tap [ ⏏ ]"),
         Line::from(""),
@@ -6883,7 +6980,9 @@ fn render_help_modal(
                 || (eink_color
                     && matches!(target, HitTarget::TriggerAction(Action::ToggleEinkColor)))
                 || (compact_mode
-                    && matches!(target, HitTarget::TriggerAction(Action::ToggleCompact)));
+                    && matches!(target, HitTarget::TriggerAction(Action::ToggleCompact)))
+                || (show_bottom_bar
+                    && matches!(target, HitTarget::TriggerAction(Action::ToggleBottomBar)));
             if active_toggle {
                 Style::default()
                     .bg(EINK_INK)
@@ -6896,15 +6995,13 @@ fn render_help_modal(
                     .add_modifier(Modifier::BOLD)
             }
         } else {
-            let compact_on =
-                compact_mode && matches!(target, HitTarget::TriggerAction(Action::ToggleCompact));
+            let toggle_on = (compact_mode
+                && matches!(target, HitTarget::TriggerAction(Action::ToggleCompact)))
+                || (show_bottom_bar
+                    && matches!(target, HitTarget::TriggerAction(Action::ToggleBottomBar)));
             Style::default()
                 .bg(Color::Reset)
-                .fg(if compact_on {
-                    Color::Green
-                } else {
-                    Color::Cyan
-                })
+                .fg(if toggle_on { Color::Green } else { Color::Cyan })
                 .add_modifier(Modifier::UNDERLINED)
         };
         buf.set_string(bx, by, lbl, bstyle);
@@ -13754,6 +13851,121 @@ mod tests {
             };
             assert!(rendered.contains(expect_lbl));
             assert!(rendered.contains("^b z"));
+        }
+    }
+
+    #[test]
+    fn hiding_bottom_bar_reclaims_terminal_row_and_exposes_help_toggle() {
+        let area = Rect::new(0, 0, 80, 24);
+        let shown = compute_terminal_rect_with_bottom_bar(area, false, 24, false, true);
+        let hidden = compute_terminal_rect_with_bottom_bar(area, false, 24, false, false);
+        assert_eq!(shown.height, 22);
+        assert_eq!(hidden.height, 23);
+        assert_eq!(bottom_bar_height_with_visibility(area, false, true), 1);
+        assert_eq!(bottom_bar_height_with_visibility(area, false, false), 0);
+
+        // Rendering with show_bottom_bar = false omits the bottom quota bar text
+        let world = World::default();
+        let quota = crate::usage::AgentQuota {
+            agent: crate::usage::AgentKind::Antigravity,
+            metrics: vec![crate::usage::QuotaMetric {
+                window_label: "7d".to_string(),
+                remaining_percent: 85.0,
+                value_text: None,
+                detail: Some("2d".to_string()),
+            }],
+            context: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| {
+                let _ = render_ui_with_compact_and_bottom_bar(
+                    f,
+                    &world,
+                    None,
+                    false,
+                    24,
+                    false,
+                    false,
+                    false,
+                    false,
+                    0,
+                    None,
+                    false,
+                    &Modal::None,
+                    None,
+                    false,
+                    None,
+                    false,
+                    Some(&quota),
+                    false,
+                    false,
+                    false,
+                    0,
+                    None,
+                    &[],
+                    false,
+                    None,
+                    false,
+                );
+            })
+            .unwrap();
+        let last_row: String = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, 23)].symbol())
+            .collect();
+        assert!(!last_row.contains("85%"));
+
+        // Help modal exposes BotBar toggle hit target and ^b u shortcut line
+        for (show_bar, expect_lbl) in [(true, "BotBar: ON"), (false, "BotBar: OFF")] {
+            let mut help_term = Terminal::new(TestBackend::new(80, 36)).unwrap();
+            let mut hits = Vec::new();
+            help_term
+                .draw(|f| {
+                    let geom = render_ui_with_compact_and_bottom_bar(
+                        f,
+                        &world,
+                        None,
+                        false,
+                        24,
+                        false,
+                        false,
+                        false,
+                        false,
+                        0,
+                        None,
+                        false,
+                        &Modal::Help,
+                        None,
+                        false,
+                        None,
+                        false,
+                        None,
+                        false,
+                        false,
+                        false,
+                        0,
+                        None,
+                        &[],
+                        false,
+                        None,
+                        show_bar,
+                    );
+                    hits = geom.hits;
+                })
+                .unwrap();
+            assert!(hits
+                .iter()
+                .any(|h| h.target == HitTarget::TriggerAction(Action::ToggleBottomBar)));
+            let rendered: String = (0..36)
+                .map(|y| {
+                    (0..80)
+                        .map(|x| help_term.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(rendered.contains(expect_lbl));
+            assert!(rendered.contains("^b u"));
         }
     }
 }
