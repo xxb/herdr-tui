@@ -1168,7 +1168,9 @@ impl World {
                             .and_then(|p| p.to_str().map(String::from))
                             .unwrap_or_else(|| "/".to_string())
                     });
-                let run_res = core.call("terminal.run", json!({ "cwd": cwd, "bg": true }))?;
+                let run_params =
+                    build_terminal_run_params(&cwd, None, collect_forwarded_terminal_env());
+                let run_res = core.call("terminal.run", run_params)?;
                 if let Some(info) = TerminalInfo::from_json(&run_res) {
                     self.terminals.insert(info.address.clone(), info);
                     if self.reconcile_doc_in_place() {
@@ -1568,16 +1570,14 @@ impl World {
                     .unwrap_or_else(|| "/".to_string())
             });
 
-        let run_res = core.call(
-            "terminal.run",
-            json!({
-                "cwd": cwd,
-                "bg": true,
-                "labels": {
-                    "herdr.seen": "0",
-                },
-            }),
-        )?;
+        let run_params = build_terminal_run_params(
+            &cwd,
+            Some(json!({
+                "herdr.seen": "0",
+            })),
+            collect_forwarded_terminal_env(),
+        );
+        let run_res = core.call("terminal.run", run_params)?;
         let Some(info) = TerminalInfo::from_json(&run_res) else {
             return Ok(());
         };
@@ -1654,16 +1654,14 @@ impl World {
                     .unwrap_or_else(|| "/".to_string())
             });
 
-        let run_res = core.call(
-            "terminal.run",
-            json!({
-                "cwd": cwd,
-                "bg": true,
-                "labels": {
-                    "herdr.seen": "0",
-                },
-            }),
-        )?;
+        let run_params = build_terminal_run_params(
+            &cwd,
+            Some(json!({
+                "herdr.seen": "0",
+            })),
+            collect_forwarded_terminal_env(),
+        );
+        let run_res = core.call("terminal.run", run_params)?;
         let Some(info) = TerminalInfo::from_json(&run_res) else {
             return Ok(());
         };
@@ -1808,6 +1806,50 @@ impl World {
         }
         false
     }
+}
+
+/// Strictly allowlisted non-sensitive outer environment variables forwarded when `hct` spawns a
+/// new `herdr-core` terminal via `terminal.run`.
+///
+/// Limited to Antigravity CLI's documented remote microphone loopback address (`ANTIGRAVITY_MIC`)
+/// so `/record` dictation over SSH works inside newly created `hct` tabs across Linux and macOS.
+const FORWARDED_TERMINAL_ENV_KEYS: &[&str] = &["ANTIGRAVITY_MIC"];
+
+fn collect_forwarded_terminal_env() -> serde_json::Map<String, Value> {
+    collect_forwarded_terminal_env_from(|key| std::env::var(key).ok())
+}
+
+fn collect_forwarded_terminal_env_from<F>(lookup: F) -> serde_json::Map<String, Value>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut env = serde_json::Map::new();
+    for &key in FORWARDED_TERMINAL_ENV_KEYS {
+        if let Some(raw) = lookup(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                env.insert(key.to_string(), Value::String(trimmed.to_string()));
+            }
+        }
+    }
+    env
+}
+
+fn build_terminal_run_params(
+    cwd: &str,
+    labels: Option<Value>,
+    forwarded_env: serde_json::Map<String, Value>,
+) -> Value {
+    let mut params = serde_json::Map::new();
+    params.insert("cwd".to_string(), Value::String(cwd.to_string()));
+    params.insert("bg".to_string(), Value::Bool(true));
+    if let Some(lbls) = labels {
+        params.insert("labels".to_string(), lbls);
+    }
+    if !forwarded_env.is_empty() {
+        params.insert("env".to_string(), Value::Object(forwarded_env));
+    }
+    Value::Object(params)
 }
 
 #[cfg(test)]
@@ -2660,6 +2702,49 @@ mod tests {
         assert_eq!(
             world.tab_display_name_with_home(&implicit_space, 1, home),
             "beta"
+        );
+    }
+
+    #[test]
+    fn forwarded_terminal_env_only_passes_valid_allowlisted_vars() {
+        let forwarded = collect_forwarded_terminal_env_from(|key| match key {
+            "ANTIGRAVITY_MIC" => Some(" 127.0.0.1:24713 ".to_string()),
+            "OPENAI_API_KEY" => Some("secret".to_string()),
+            _ => None,
+        });
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(
+            forwarded.get("ANTIGRAVITY_MIC"),
+            Some(&Value::String("127.0.0.1:24713".to_string()))
+        );
+        assert!(!forwarded.contains_key("OPENAI_API_KEY"));
+
+        let blank = collect_forwarded_terminal_env_from(|_| Some("   ".to_string()));
+        assert!(blank.is_empty());
+
+        let with_control =
+            collect_forwarded_terminal_env_from(|_| Some("127.0.0.1:24713\nfoo".to_string()));
+        assert!(with_control.is_empty());
+    }
+
+    #[test]
+    fn build_terminal_run_params_omits_empty_env_and_includes_forwarded_mic() {
+        let plain = build_terminal_run_params("/work/demo", None, serde_json::Map::new());
+        assert_eq!(plain, json!({ "cwd": "/work/demo", "bg": true }));
+
+        let forwarded = collect_forwarded_terminal_env_from(|key| {
+            (key == "ANTIGRAVITY_MIC").then(|| "127.0.0.1:24713".to_string())
+        });
+        let with_env =
+            build_terminal_run_params("/work/demo", Some(json!({ "herdr.seen": "0" })), forwarded);
+        assert_eq!(
+            with_env,
+            json!({
+                "cwd": "/work/demo",
+                "bg": true,
+                "labels": { "herdr.seen": "0" },
+                "env": { "ANTIGRAVITY_MIC": "127.0.0.1:24713" }
+            })
         );
     }
 }
