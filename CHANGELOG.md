@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.22.0](https://github.com/xxb/herdr-tui/compare/v0.21.0...v0.22.0) (2026-12-08)
+
+
+### Features
+
+* **core:** forward ANTIGRAVITY_MIC env into newly created terminals (Fixes [#145](https://github.com/xxb/herdr-tui/issues/145)) ([#146](https://github.com/xxb/herdr-tui/issues/146)) ([65f2409](https://github.com/xxb/herdr-tui/commit/65f240927f9da7a167f44012dd09b5ad112d0c72))
+* **ui:** use smart directory-aware tab display names (Fixes [#142](https://github.com/xxb/herdr-tui/issues/142)) ([#143](https://github.com/xxb/herdr-tui/issues/143)) ([1f371e9](https://github.com/xxb/herdr-tui/commit/1f371e989f473e49464f9803febf2162bf0b2d1d))
+
 ## [0.21.0](https://github.com/xxb/herdr-tui/compare/v0.20.0...v0.21.0) (2026-12-08)
 
 
