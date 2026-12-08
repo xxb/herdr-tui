@@ -1425,6 +1425,33 @@ pub fn render_ui_with_compact_and_bottom_bar(
 
     match modal {
         Modal::None => {
+            let preview_mod_rect = touch_mode
+                .then(|| resolve_mod_cross_rect(term_rect, mod_pos))
+                .flatten();
+            let preview_dpad_rect = touch_mode
+                .then(|| resolve_dpad_disc_rect(term_rect, dpad_pos))
+                .flatten();
+            if eink_mode {
+                let (pg_up, pg_dn) = render_eink_page_turn_tabs(
+                    f,
+                    term_rect,
+                    preview_mod_rect,
+                    preview_dpad_rect,
+                    space_slop_rect,
+                );
+                page_up_rect = pg_up;
+                page_down_rect = pg_dn;
+            }
+            if bot_h == 0 && (scrollback_offset > 0 || copied_flash) {
+                render_floating_bottom_indicators(
+                    f,
+                    term_rect,
+                    scrollback_offset,
+                    copied_flash,
+                    eink_mode,
+                    &mut hits,
+                );
+            }
             if touch_mode {
                 mod_rect = render_floating_mod_cross(
                     f,
@@ -1445,12 +1472,6 @@ pub fn render_ui_with_compact_and_bottom_bar(
                     eink_mode,
                     &mut hits,
                 );
-            }
-            if eink_mode {
-                let (pg_up, pg_dn) =
-                    render_eink_page_turn_tabs(f, term_rect, mod_rect, dpad_rect, space_slop_rect);
-                page_up_rect = pg_up;
-                page_down_rect = pg_dn;
             }
         }
         Modal::SpaceMenu => {
@@ -2394,24 +2415,8 @@ fn render_bottom_status_bar(
     let mut x = rect.x;
 
     // Reserve right-side space for optional `✓ Copied` and `▼ BOT (+N)` indicators
-    let copied_lbl = if copied_flash {
-        Some(if rect.width < 60 {
-            " ✓ "
-        } else {
-            " ✓ Copied "
-        })
-    } else {
-        None
-    };
-    let scroll_lbl = if scrollback_offset > 0 {
-        Some(if rect.width < 60 {
-            " ▼ BOT ".to_string()
-        } else {
-            format!(" ▼ BOT (+{scrollback_offset}) ")
-        })
-    } else {
-        None
-    };
+    let (copied_lbl, scroll_lbl) =
+        bottom_right_indicator_labels(rect.width, scrollback_offset, copied_flash);
     let copied_w = copied_lbl.map_or(0, |s| s.width() as u16);
     let scroll_w = scroll_lbl.as_ref().map_or(0, |s| s.width() as u16);
     let right_reserved = copied_w + scroll_w;
@@ -2765,6 +2770,178 @@ fn render_bottom_status_bar(
                 target: HitTarget::ExitScrollback,
             });
         }
+    }
+}
+
+fn bottom_right_indicator_labels(
+    width: u16,
+    scrollback_offset: usize,
+    copied_flash: bool,
+) -> (Option<&'static str>, Option<String>) {
+    let copied_lbl = if copied_flash {
+        Some(if width < 60 { " ✓ " } else { " ✓ Copied " })
+    } else {
+        None
+    };
+    let scroll_lbl = if scrollback_offset > 0 {
+        Some(if width < 60 {
+            " ▼ BOT ".to_string()
+        } else {
+            format!(" ▼ BOT (+{scrollback_offset}) ")
+        })
+    } else {
+        None
+    };
+    (copied_lbl, scroll_lbl)
+}
+
+/// Overlay transient `✓ Copied` and clickable `▼ BOT (+N)` pills in the bottom-right corner
+/// of `term_rect` when the bottom status bar is hidden (`bot_h == 0`), without resizing the PTY.
+fn render_floating_bottom_indicators(
+    f: &mut Frame,
+    term_rect: Rect,
+    scrollback_offset: usize,
+    copied_flash: bool,
+    eink_mode: bool,
+    hits: &mut Vec<HitRegion>,
+) {
+    if term_rect.width == 0 || term_rect.height == 0 || (scrollback_offset == 0 && !copied_flash) {
+        return;
+    }
+    let row = term_rect.y + term_rect.height - 1;
+    let buf = f.buffer_mut();
+    if row >= buf.area.height {
+        return;
+    }
+    let min_x = term_rect.x;
+    let max_x = term_rect
+        .x
+        .saturating_add(term_rect.width)
+        .min(buf.area.width);
+    let avail_w = max_x.saturating_sub(min_x);
+    if avail_w == 0 {
+        return;
+    }
+
+    let (raw_copied, raw_scroll) =
+        bottom_right_indicator_labels(avail_w, scrollback_offset, copied_flash);
+
+    // Prioritize the clickable scroll-to-bottom pill on the far right, degrading gracefully on ultra-narrow viewports.
+    let scroll_lbl = raw_scroll.and_then(|s| {
+        if (s.width() as u16) <= avail_w {
+            Some(s)
+        } else if (" ▼ BOT ".width() as u16) <= avail_w {
+            Some(" ▼ BOT ".to_string())
+        } else if (" ▼ ".width() as u16) <= avail_w {
+            Some(" ▼ ".to_string())
+        } else if ("▼".width() as u16) <= avail_w {
+            Some("▼".to_string())
+        } else {
+            None
+        }
+    });
+    let scroll_w = scroll_lbl.as_ref().map_or(0, |s| s.width() as u16);
+
+    // Fit optional transient `✓ Copied` pill to the left of `▼ BOT` with a 1-cell gap when both appear.
+    let rem_for_copied = avail_w.saturating_sub(scroll_w);
+    let gap_w: u16 = if scroll_w > 0 && rem_for_copied > 1 {
+        1
+    } else {
+        0
+    };
+    let copied_lbl = raw_copied.and_then(|c| {
+        let cw = c.width() as u16;
+        if cw.saturating_add(gap_w) <= rem_for_copied {
+            Some(c)
+        } else {
+            let short = " ✓ ";
+            let sw = short.width() as u16;
+            if sw.saturating_add(gap_w) <= rem_for_copied {
+                Some(short)
+            } else if scroll_w == 0 && ("✓".width() as u16) <= rem_for_copied {
+                Some("✓")
+            } else {
+                None
+            }
+        }
+    });
+    let copied_w = copied_lbl.map_or(0, |s| s.width() as u16);
+    let actual_gap = if scroll_w > 0 && copied_w > 0 {
+        gap_w
+    } else {
+        0
+    };
+    let total_w = copied_w.saturating_add(actual_gap).saturating_add(scroll_w);
+    if total_w == 0 {
+        return;
+    }
+
+    let start_x = max_x.saturating_sub(total_w);
+
+    // Sanitize split wide (CJK) glyphs at overlay boundaries so ratatui never emits half-wide artifacts.
+    if start_x > min_x && buf[(start_x - 1, row)].symbol().width() == 2 {
+        buf[(start_x - 1, row)].set_symbol(" ");
+    }
+    if max_x < buf.area.width && buf[(max_x - 1, row)].symbol().width() == 2 {
+        buf[(max_x, row)].set_symbol(" ");
+    }
+
+    let reset_span = |buf: &mut Buffer, x: u16, w: u16, fill_bg: Color| {
+        for cx in x..x.saturating_add(w).min(max_x) {
+            let cell = &mut buf[(cx, row)];
+            cell.reset();
+            cell.set_bg(fill_bg);
+        }
+    };
+
+    let clear_bg = if eink_mode { EINK_PAPER } else { Color::Reset };
+    let mut rx = start_x;
+
+    if let Some(clbl) = copied_lbl {
+        reset_span(buf, rx, copied_w, clear_bg);
+        let copied_style = if eink_mode {
+            Style::default()
+                .bg(EINK_INK)
+                .fg(EINK_PAPER)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .bg(Color::Reset)
+                .fg(Color::Green)
+                .add_modifier(Modifier::REVERSED)
+        };
+        buf.set_string(rx, row, clbl, copied_style);
+        rx = rx.saturating_add(copied_w);
+    }
+
+    if actual_gap > 0 {
+        reset_span(buf, rx, actual_gap, clear_bg);
+        rx = rx.saturating_add(actual_gap);
+    }
+
+    if let Some(slbl) = scroll_lbl {
+        reset_span(buf, rx, scroll_w, clear_bg);
+        let scroll_style = if eink_mode {
+            Style::default()
+                .bg(EINK_INK)
+                .fg(EINK_PAPER)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .bg(Color::Reset)
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::REVERSED)
+        };
+        buf.set_string(rx, row, &slbl, scroll_style);
+        hits.push(HitRegion {
+            rect: Rect {
+                x: rx,
+                y: row,
+                width: scroll_w,
+                height: 1,
+            },
+            target: HitTarget::ExitScrollback,
+        });
     }
 }
 
@@ -14045,5 +14222,408 @@ mod tests {
                 "fuzzy query `{query}` should match tab2"
             );
         }
+    }
+
+    #[test]
+    fn hidden_bottom_bar_floats_bot_and_copied_pills_with_clean_styles_cjk_and_zorder() {
+        let world = World::default();
+
+        // 1. Normal mode: styled VT bottom row (ITALIC + DIM + UNDERLINED + CJK) while scrolled up + copied_flash
+        let nz = |v: u16| std::num::NonZeroU16::new(v).unwrap();
+        let mut parser = vt100::Parser::new(nz(8), nz(80), 32);
+        for i in 0..20 {
+            parser.process(format!("history line {i}\r\n").as_bytes());
+        }
+        // Build a row with wide CJK chars reaching all the way to the right edge + italic/dim/underlined SGR
+        parser.process(b"\x1b[2;3;4m");
+        parser.process("中".repeat(40).as_bytes());
+        parser.process(b"\x1b[0m");
+        parser.screen_mut().set_scrollback(5);
+
+        // 1a. Hidden bottom bar at scrollback_offset == 0 && !copied_flash renders NO floating badge
+        let mut idle_term = Terminal::new(TestBackend::new(80, 9)).unwrap();
+        let mut idle_hits = Vec::new();
+        idle_term
+            .draw(|f| {
+                let geom = render_ui_with_compact_and_bottom_bar(
+                    f,
+                    &world,
+                    Some(parser.screen()),
+                    false,
+                    24,
+                    false,
+                    false,
+                    false,
+                    false,
+                    0,
+                    None,
+                    false,
+                    &Modal::None,
+                    None,
+                    false,
+                    None,
+                    false,
+                    None,
+                    false,
+                    false,
+                    false,
+                    0,
+                    None,
+                    &[],
+                    false,
+                    None,
+                    false,
+                );
+                assert_eq!(geom.term_rect, Rect::new(0, 1, 80, 8));
+                idle_hits = geom.hits;
+            })
+            .unwrap();
+        assert!(!idle_hits
+            .iter()
+            .any(|h| h.target == HitTarget::ExitScrollback));
+        let idle_row: String = (0..80)
+            .map(|x| idle_term.backend().buffer()[(x, 8)].symbol())
+            .collect();
+        assert!(!idle_row.contains("BOT"));
+
+        // 1b. Hidden bottom bar with scrollback_offset == 5 && copied_flash == true
+        let mut term = Terminal::new(TestBackend::new(80, 9)).unwrap();
+        let mut geom_hits = Vec::new();
+        // Put CJK styled content directly on the visible last row while scrolled
+        let mut cjk_parser = vt100::Parser::new(nz(8), nz(80), 32);
+        for _ in 0..12 {
+            cjk_parser.process(b"\x1b[2;3;4m");
+            cjk_parser.process("中".repeat(40).as_bytes());
+            cjk_parser.process(b"\x1b[0m\r\n");
+        }
+        cjk_parser.screen_mut().set_scrollback(5);
+
+        term.draw(|f| {
+            let geom = render_ui_with_compact_and_bottom_bar(
+                f,
+                &world,
+                Some(cjk_parser.screen()),
+                false,
+                24,
+                false,
+                false,
+                false,
+                false,
+                5,
+                None,
+                true,
+                &Modal::None,
+                None,
+                false,
+                None,
+                false,
+                None,
+                false,
+                false,
+                false,
+                0,
+                None,
+                &[],
+                false,
+                None,
+                false,
+            );
+            // Terminal height stays 8 (reclaimed bottom row preserved, zero resize)
+            assert_eq!(geom.term_rect, Rect::new(0, 1, 80, 8));
+            geom_hits = geom.hits;
+        })
+        .unwrap();
+
+        let buf = term.backend().buffer();
+        let last_row_str: String = (0..80).map(|x| buf[(x, 8)].symbol()).collect();
+        assert!(
+            last_row_str.contains("✓ Copied") && last_row_str.contains("▼ BOT (+5)"),
+            "expected both floating pills on row 8: {last_row_str:?}"
+        );
+        let scroll_lbl = " ▼ BOT (+5) ";
+        let copied_lbl = " ✓ Copied ";
+        let scroll_w = scroll_lbl.width() as u16;
+        let copied_w = copied_lbl.width() as u16;
+        let scroll_x = 80 - scroll_w;
+        let gap_x = scroll_x - 1;
+        let copied_x = gap_x - copied_w;
+
+        // Verify left-boundary wide CJK char is sanitized cleanly (not left half-wide before copied_x)
+        if copied_x > 0 {
+            assert_ne!(
+                buf[(copied_x - 1, 8)].symbol().width(),
+                2,
+                "left boundary before floating badge must not retain a dangling width-2 glyph"
+            );
+        }
+        // Verify separator gap is clean Reset space
+        assert_eq!(buf[(gap_x, 8)].symbol(), " ");
+        assert_eq!(buf[(gap_x, 8)].bg, Color::Reset);
+        assert!(buf[(gap_x, 8)].modifier.is_empty());
+
+        // Verify Normal-mode pill styles: Reset bg, ANSI fg, REVERSED, NO BOLD, NO leaked VT modifiers
+        for x in copied_x..copied_x + copied_w {
+            let cell = &buf[(x, 8)];
+            assert_eq!(cell.bg, Color::Reset);
+            assert_eq!(cell.fg, Color::Green);
+            assert_eq!(cell.modifier, Modifier::REVERSED);
+        }
+        for x in scroll_x..80 {
+            let cell = &buf[(x, 8)];
+            assert_eq!(cell.bg, Color::Reset);
+            assert_eq!(cell.fg, Color::Cyan);
+            assert_eq!(cell.modifier, Modifier::REVERSED);
+        }
+        // Clicking `▼ BOT (+5)` triggers ExitScrollback; clicking `✓ Copied` does not
+        assert_eq!(
+            find_hit_target(&geom_hits, scroll_x, 8),
+            Some(HitTarget::ExitScrollback)
+        );
+        assert_eq!(
+            find_hit_target(&geom_hits, 79, 8),
+            Some(HitTarget::ExitScrollback)
+        );
+        assert_eq!(find_hit_target(&geom_hits, copied_x, 8), None);
+
+        // 2. E-Ink mode: Carta 4-bit neutral ink/paper bold pill, zero DIM
+        let mut eink_term = Terminal::new(TestBackend::new(48, 9)).unwrap();
+        let mut eink_hits = Vec::new();
+        eink_term
+            .draw(|f| {
+                let geom = render_ui_with_compact_and_bottom_bar(
+                    f,
+                    &world,
+                    Some(cjk_parser.screen()),
+                    false,
+                    24,
+                    false,
+                    false,
+                    false,
+                    false,
+                    5,
+                    None,
+                    true,
+                    &Modal::None,
+                    None,
+                    false,
+                    None,
+                    false,
+                    None,
+                    true,
+                    false,
+                    false,
+                    0,
+                    None,
+                    &[],
+                    false,
+                    None,
+                    false,
+                );
+                eink_hits = geom.hits;
+            })
+            .unwrap();
+        let ebuf = eink_term.backend().buffer();
+        let erow: String = (0..48).map(|x| ebuf[(x, 8)].symbol()).collect();
+        assert!(erow.contains(" ✓ ") && erow.contains(" ▼ BOT "));
+        let ebot_x = 48 - (" ▼ BOT ".width() as u16);
+        let egap_x = ebot_x - 1;
+        assert_eq!(ebuf[(egap_x, 8)].bg, EINK_PAPER);
+        for x in ebot_x..48 {
+            let cell = &ebuf[(x, 8)];
+            assert_eq!(cell.bg, EINK_INK);
+            assert_eq!(cell.fg, EINK_PAPER);
+            assert!(cell.modifier.contains(Modifier::BOLD));
+            assert!(!cell.modifier.contains(Modifier::DIM));
+        }
+        assert_eq!(
+            find_hit_target(&eink_hits, ebot_x, 8),
+            Some(HitTarget::ExitScrollback)
+        );
+
+        // 3. Ultra-narrow viewport degrades gracefully (`▼` still clickable)
+        let mut tiny_term = Terminal::new(TestBackend::new(4, 4)).unwrap();
+        let mut tiny_hits = Vec::new();
+        tiny_term
+            .draw(|f| {
+                let geom = render_ui_with_compact_and_bottom_bar(
+                    f,
+                    &world,
+                    None,
+                    false,
+                    24,
+                    false,
+                    false,
+                    false,
+                    false,
+                    9,
+                    None,
+                    true,
+                    &Modal::None,
+                    None,
+                    false,
+                    None,
+                    false,
+                    None,
+                    false,
+                    false,
+                    false,
+                    0,
+                    None,
+                    &[],
+                    false,
+                    None,
+                    false,
+                );
+                tiny_hits = geom.hits;
+            })
+            .unwrap();
+        let tiny_row: String = (0..4)
+            .map(|x| tiny_term.backend().buffer()[(x, 3)].symbol())
+            .collect();
+        assert!(tiny_row.contains('▼'), "tiny_row={tiny_row:?}");
+        assert_eq!(
+            find_hit_target(&tiny_hits, 3, 3),
+            Some(HitTarget::ExitScrollback)
+        );
+
+        // 4. Open modal suppresses the floating badge
+        let mut modal_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut modal_hits = Vec::new();
+        modal_term
+            .draw(|f| {
+                let geom = render_ui_with_compact_and_bottom_bar(
+                    f,
+                    &world,
+                    Some(cjk_parser.screen()),
+                    false,
+                    24,
+                    false,
+                    false,
+                    false,
+                    false,
+                    5,
+                    None,
+                    true,
+                    &Modal::Help,
+                    None,
+                    false,
+                    None,
+                    false,
+                    None,
+                    false,
+                    false,
+                    false,
+                    0,
+                    None,
+                    &[],
+                    false,
+                    None,
+                    false,
+                );
+                modal_hits = geom.hits;
+            })
+            .unwrap();
+        assert!(!modal_hits
+            .iter()
+            .any(|h| h.target == HitTarget::ExitScrollback));
+
+        // 5. `--touch` mode: default D-Pad sits 1 row above bottom (no overlap, `▼ BOT` clickable),
+        //    and dragging D-Pad onto bottom-right preserves visual + hit-test z-order
+        let mut touch_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut default_touch_hits = Vec::new();
+        touch_term
+            .draw(|f| {
+                let geom = render_ui_with_compact_and_bottom_bar(
+                    f,
+                    &world,
+                    Some(cjk_parser.screen()),
+                    false,
+                    24,
+                    true,
+                    false,
+                    false,
+                    false,
+                    5,
+                    None,
+                    false,
+                    &Modal::None,
+                    None,
+                    false,
+                    None,
+                    false,
+                    None,
+                    false,
+                    false,
+                    false,
+                    0,
+                    None,
+                    &[],
+                    false,
+                    None,
+                    false,
+                );
+                let drect = geom.dpad_rect.expect("default dpad rect");
+                assert!(
+                    drect.y + drect.height <= 23,
+                    "default dpad should clear bottom row 23"
+                );
+                default_touch_hits = geom.hits;
+            })
+            .unwrap();
+        assert_eq!(
+            find_hit_target(&default_touch_hits, 79, 23),
+            Some(HitTarget::ExitScrollback)
+        );
+
+        let mut dragged_hits = Vec::new();
+        let mut dragged_dpad = None;
+        touch_term
+            .draw(|f| {
+                let geom = render_ui_with_compact_and_bottom_bar(
+                    f,
+                    &world,
+                    Some(cjk_parser.screen()),
+                    false,
+                    24,
+                    true,
+                    false,
+                    false,
+                    false,
+                    5,
+                    None,
+                    false,
+                    &Modal::None,
+                    None,
+                    false,
+                    Some((65, 17)), // D-Pad bottom arm overlaps row 23 cols 70..75
+                    false,
+                    None,
+                    false,
+                    false,
+                    false,
+                    0,
+                    None,
+                    &[],
+                    false,
+                    None,
+                    false,
+                );
+                dragged_dpad = geom.dpad_rect;
+                dragged_hits = geom.hits;
+            })
+            .unwrap();
+        let drect = dragged_dpad.expect("dragged dpad");
+        // Solid bottom arm of D-Pad at (72, 23) wins hit-testing over underlying badge
+        assert!(is_on_dpad_disc(Some(drect), 72, 23));
+        assert_ne!(
+            find_hit_target(&dragged_hits, 72, 23),
+            Some(HitTarget::ExitScrollback)
+        );
+        // Hollow bottom-right corner of D-Pad at (79, 23) still exposes clickable `▼ BOT`
+        assert!(!is_on_dpad_disc(Some(drect), 79, 23));
+        assert_eq!(
+            find_hit_target(&dragged_hits, 79, 23),
+            Some(HitTarget::ExitScrollback)
+        );
     }
 }
