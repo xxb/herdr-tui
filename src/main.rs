@@ -59,7 +59,8 @@ use crossterm::{
     },
     terminal::{
         disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, BeginSynchronizedUpdate,
-        Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+        Clear, ClearType, DisableLineWrap, EnableLineWrap, EndSynchronizedUpdate,
+        EnterAlternateScreen, LeaveAlternateScreen,
     },
 };
 use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal};
@@ -123,6 +124,7 @@ fn write_terminal_enter_sequence_with_keyboard<W: Write>(
         SetUnderlineColor(CrosstermColor::Reset),
         SetAttribute(CrosstermAttribute::Reset),
         EnterAlternateScreen,
+        DisableLineWrap,
         Clear(ClearType::All),
         MoveTo(0, 0),
         EnableMouseCapture,
@@ -162,7 +164,9 @@ fn write_terminal_leave_sequence_with_options<W: Write>(
         SetAttribute(CrosstermAttribute::Reset),
         Clear(ClearType::All),
         MoveTo(0, 0),
+        EnableLineWrap,
         LeaveAlternateScreen,
+        EnableLineWrap,
         SetForegroundColor(CrosstermColor::Reset),
         SetBackgroundColor(CrosstermColor::Reset),
         SetUnderlineColor(CrosstermColor::Reset),
@@ -7676,6 +7680,7 @@ fn run_app_loop(
             };
             queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
             if force_clear {
+                queue!(terminal.backend_mut(), DisableLineWrap)?;
                 terminal.clear()?;
                 force_clear = false;
             }
@@ -8927,8 +8932,12 @@ mod tests {
         let clear_enter_idx = enter_str
             .find("\x1b[2J")
             .expect("Clear(ClearType::All) on enter");
+        let disable_wrap_idx = enter_str
+            .find("\x1b[?7l")
+            .expect("DisableLineWrap after EnterAlternateScreen");
         assert!(reset_idx < alt_enter_idx);
-        assert!(alt_enter_idx < clear_enter_idx);
+        assert!(alt_enter_idx < disable_wrap_idx);
+        assert!(disable_wrap_idx < clear_enter_idx);
 
         let mut leave_buf = Vec::new();
         write_terminal_leave_sequence(&mut leave_buf).unwrap();
@@ -8942,12 +8951,20 @@ mod tests {
         let alt_leave_idx = leave_str
             .find("\x1b[?1049l")
             .expect("LeaveAlternateScreen on leave");
+        let enable_wrap_before_idx = leave_str
+            .find("\x1b[?7h")
+            .expect("EnableLineWrap before LeaveAlternateScreen");
+        let enable_wrap_after_idx = leave_str
+            .rfind("\x1b[?7h")
+            .expect("EnableLineWrap after LeaveAlternateScreen");
         let show_cursor_idx = leave_str
             .rfind("\x1b[?25h")
             .expect("Show cursor after LeaveAlternateScreen");
         assert!(disable_mouse_idx < alt_leave_idx);
-        assert!(clear_leave_idx < alt_leave_idx);
-        assert!(alt_leave_idx < show_cursor_idx);
+        assert!(clear_leave_idx < enable_wrap_before_idx);
+        assert!(enable_wrap_before_idx < alt_leave_idx);
+        assert!(alt_leave_idx < enable_wrap_after_idx);
+        assert!(enable_wrap_after_idx < show_cursor_idx);
     }
 
     #[test]
