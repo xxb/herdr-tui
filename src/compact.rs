@@ -703,6 +703,23 @@ fn find_process_chain_end(
     end
 }
 
+#[derive(Clone, Copy)]
+struct OuterBlankContext {
+    is_process: bool,
+    is_safe_blank: bool,
+    is_protected: bool,
+    prev_is_process: bool,
+    next_is_process: bool,
+    has_non_blank_after: bool,
+}
+
+fn should_trim_outer_process_blank(ctx: OuterBlankContext) -> bool {
+    if ctx.is_process || !ctx.is_safe_blank || ctx.is_protected {
+        return false;
+    }
+    ctx.next_is_process || (ctx.prev_is_process && ctx.has_non_blank_after)
+}
+
 fn count_compacted_rows(
     grid: &CapturedGrid,
     proc_class: &[ProcessRowClass],
@@ -710,27 +727,68 @@ fn count_compacted_rows(
     protect_cursor: bool,
     cur_row: u16,
 ) -> (usize, Option<usize>) {
+    const FLAG_PROCESS: u8 = 1 << 0;
+    const FLAG_BLANK: u8 = 1 << 1;
+    const FLAG_SAFE_BLANK: u8 = 1 << 2;
+    const FLAG_PROTECTED_CURSOR: u8 = 1 << 3;
+
     let total_rows = grid.rows.len();
-    let mut total_vis = 0usize;
-    let mut bottom_vis_idx = None;
+    let mut collapsed: Vec<u8> = Vec::with_capacity(total_rows);
+    let mut raw_bottom_vis_idx = None;
     let mut i = 0usize;
     while i < total_rows {
         if proc_class[i] == ProcessRowClass::None {
             if i == bottom_rel_idx {
-                bottom_vis_idx = Some(total_vis);
+                raw_bottom_vis_idx = Some(collapsed.len());
             }
-            total_vis += 1;
+            let mut flags = 0u8;
+            if grid.rows[i].is_blank {
+                flags |= FLAG_BLANK;
+            }
+            if grid.rows[i].is_safe_blank {
+                flags |= FLAG_SAFE_BLANK;
+            }
+            if protect_cursor && grid.rows[i].live_scr_row == Some(cur_row) {
+                flags |= FLAG_PROTECTED_CURSOR;
+            }
+            collapsed.push(flags);
             i += 1;
         } else {
             let end = find_process_chain_end(grid, proc_class, i, protect_cursor, cur_row);
             if bottom_rel_idx >= i && bottom_rel_idx <= end {
-                bottom_vis_idx = Some(total_vis);
+                raw_bottom_vis_idx = Some(collapsed.len());
             }
-            total_vis += 1;
+            collapsed.push(FLAG_PROCESS);
             i = end + 1;
         }
     }
-    (total_vis, bottom_vis_idx)
+
+    let len = collapsed.len();
+    let last_non_blank = collapsed.iter().rposition(|&f| (f & FLAG_BLANK) == 0);
+    let mut total_vis = 0usize;
+    let mut bottom_vis_idx = None;
+    for k in 0..len {
+        let f = collapsed[k];
+        let prev_is_process = k > 0 && (collapsed[k - 1] & FLAG_PROCESS) != 0;
+        let next_is_process = k + 1 < len && (collapsed[k + 1] & FLAG_PROCESS) != 0;
+        let trimmed = should_trim_outer_process_blank(OuterBlankContext {
+            is_process: (f & FLAG_PROCESS) != 0,
+            is_safe_blank: (f & FLAG_SAFE_BLANK) != 0,
+            is_protected: (f & FLAG_PROTECTED_CURSOR) != 0,
+            prev_is_process,
+            next_is_process,
+            has_non_blank_after: last_non_blank.is_some_and(|last| k < last),
+        });
+        if !trimmed {
+            if raw_bottom_vis_idx == Some(k) {
+                bottom_vis_idx = Some(total_vis);
+            }
+            total_vis += 1;
+        } else if raw_bottom_vis_idx == Some(k) {
+            bottom_vis_idx = Some(total_vis.saturating_sub(1));
+        }
+    }
+    (total_vis, bottom_vis_idx.filter(|&idx| idx < total_vis))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -920,12 +978,7 @@ pub fn build_compact_vt_view_with_cache(
             count_compacted_rows(&grid, &proc_class, bottom_rel_idx, protect_cursor, cur_row);
         let anchor = bottom_vis_idx.unwrap_or_else(|| total_vis.saturating_sub(1));
         let win_start = (anchor + 1).saturating_sub(eff_rows_usize);
-        let top_may_continue = win_start == 0
-            || (win_start == 1
-                && grid.rows[0].is_safe_blank
-                && proc_class
-                    .get(1)
-                    .is_some_and(|&c| c != ProcessRowClass::None));
+        let top_may_continue = win_start == 0 || (win_start == 1 && grid.rows[0].is_safe_blank);
         if anchor + 1 >= eff_rows_usize && !top_may_continue {
             break;
         }
@@ -970,9 +1023,10 @@ pub fn build_compact_vt_view_with_cache(
             let (total_vis, _) =
                 count_compacted_rows(&grid, &proc_class, bottom_rel_idx, protect_cursor, cur_row);
             let bottom_may_continue = total_vis == eff_rows_usize
-                && proc_class
+                && (proc_class
                     .last()
-                    .is_some_and(|&c| c != ProcessRowClass::None);
+                    .is_some_and(|&c| c != ProcessRowClass::None)
+                    || grid.rows.last().is_some_and(|r| r.is_safe_blank));
             if total_vis >= eff_rows_usize && !bottom_may_continue {
                 break;
             }
@@ -1108,6 +1162,86 @@ pub fn build_compact_vt_view_with_cache(
         });
         i = end + 1;
     }
+
+    let protected_timestamp_rows = if !timestamp_entries.is_empty() && eff_cols >= 5 {
+        let all_len = u16::try_from(all_vis.len()).unwrap_or(u16::MAX);
+        let logical = build_logical_lines_for_compact(&all_vis[..usize::from(all_len)], eff_cols);
+        let pre_cursor = if protect_cursor {
+            cursor_all_vis_idx.and_then(|idx| u16::try_from(idx).ok())
+        } else {
+            None
+        };
+        compute_timestamp_overlays_from_logical_lines(
+            logical,
+            |r| all_vis.get(usize::from(r)).is_some_and(|row| row.is_blank),
+            |r| {
+                all_vis
+                    .get(usize::from(r))
+                    .is_some_and(|row| row.is_safe_blank)
+            },
+            0,
+            all_len,
+            eff_cols,
+            scrollback_offset,
+            pre_cursor,
+            timestamp_entries,
+            allow_tail_fallback && scrollback_offset == 0,
+            now_secs,
+            utc_offset_secs,
+        )
+    } else {
+        None
+    };
+
+    let last_non_blank = all_vis.iter().rposition(|row| !row.is_blank);
+    let orig_len = all_vis.len();
+    let mut keep = vec![true; orig_len];
+    for k in 0..orig_len {
+        let prev_is_process = k > 0 && all_vis[k - 1].is_process;
+        let next_is_process = k + 1 < orig_len && all_vis[k + 1].is_process;
+        let is_protected_cursor = protect_cursor && all_vis[k].live_scr_row == Some(cur_row);
+        let is_protected_timestamp = protected_timestamp_rows
+            .as_ref()
+            .and_then(|ov| ov.get(k))
+            .is_some_and(Option::is_some);
+        if should_trim_outer_process_blank(OuterBlankContext {
+            is_process: all_vis[k].is_process,
+            is_safe_blank: all_vis[k].is_safe_blank,
+            is_protected: is_protected_cursor || is_protected_timestamp,
+            prev_is_process,
+            next_is_process,
+            has_non_blank_after: last_non_blank.is_some_and(|last| k < last),
+        }) {
+            keep[k] = false;
+        }
+    }
+
+    let mut filtered = Vec::with_capacity(orig_len);
+    let mut new_bottom_vis_idx: Option<usize> = None;
+    let mut new_cursor_all_vis_idx: Option<usize> = None;
+    for (k, row) in all_vis.into_iter().enumerate() {
+        if keep[k] {
+            let new_idx = filtered.len();
+            if bottom_vis_idx == Some(k) {
+                new_bottom_vis_idx = Some(new_idx);
+            }
+            if cursor_all_vis_idx == Some(k) {
+                new_cursor_all_vis_idx = Some(new_idx);
+            }
+            filtered.push(row);
+        } else {
+            let snap_idx = filtered.len().saturating_sub(1);
+            if bottom_vis_idx == Some(k) {
+                new_bottom_vis_idx = Some(snap_idx);
+            }
+            if cursor_all_vis_idx == Some(k) {
+                new_cursor_all_vis_idx = Some(snap_idx);
+            }
+        }
+    }
+    let mut all_vis = filtered;
+    let bottom_vis_idx = new_bottom_vis_idx.filter(|&idx| idx < all_vis.len());
+    let cursor_all_vis_idx = new_cursor_all_vis_idx.filter(|&idx| idx < all_vis.len());
 
     let anchor = bottom_vis_idx.unwrap_or_else(|| all_vis.len().saturating_sub(1));
     let (win_start, win_end) = if anchor + 1 >= eff_rows_usize {
@@ -1269,22 +1403,20 @@ mod tests {
 
         let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
         assert_eq!(texts[0], "> Fix the build");
-        assert_eq!(texts[1], "");
         assert!(
-            texts[2].contains("● Checked 1 task (task-101)"),
+            texts[1].contains("● Checked 1 task (task-101)"),
             "expected latest primary row, got {:?}",
-            texts[2]
+            texts[1]
         );
         assert!(
-            texts[2].ends_with(" [+5]"),
+            texts[1].ends_with(" [+5]"),
             "expected [+5] badge, got {:?}",
-            texts[2]
+            texts[1]
         );
+        assert_eq!(texts[2], "All checks are done.");
         assert_eq!(texts[3], "");
-        assert_eq!(texts[4], "All checks are done.");
-        assert_eq!(texts[5], "");
-        assert_eq!(texts[6], "❯");
-        assert_eq!(view.cursor_vis_row, Some(6));
+        assert_eq!(texts[4], "❯");
+        assert_eq!(view.cursor_vis_row, Some(4));
     }
 
     #[test]
@@ -1317,9 +1449,8 @@ mod tests {
         .unwrap();
         let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
         assert_eq!(texts[0], "● Read 2 files [+2]");
-        assert_eq!(texts[1], "");
-        assert_eq!(texts[2], "● Checked the logs and fixed it.");
-        assert_eq!(texts[3], "● Read the docs first.");
+        assert_eq!(texts[1], "● Checked the logs and fixed it.");
+        assert_eq!(texts[2], "● Read the docs first.");
     }
 
     #[test]
@@ -1353,12 +1484,11 @@ mod tests {
         let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
         assert_eq!(texts[0], "● Ran 1 command [+3]");
         assert!(!view.rows[0].was_truncated_wrap);
-        assert_eq!(texts[1], "");
-        assert_eq!(texts[2], "Done.");
+        assert_eq!(texts[1], "Done.");
     }
 
     #[test]
-    fn bridges_single_safe_blank_between_process_rows_and_preserves_outer_blanks() {
+    fn bridges_single_safe_blank_between_process_rows_and_trims_outer_safe_blanks() {
         let mut parser = vt100::Parser::new(nz(12), nz(72), 0);
         parser.process(
             concat!(
@@ -1389,14 +1519,102 @@ mod tests {
         )
         .unwrap();
         let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
-        // Safe blank between Thought and Ran is bridged; styled blank (bg!=Default) is NOT bridged.
+        // Safe blank between Thought and Ran is bridged; outer safe blanks around process rows
+        // are trimmed; styled blank (bg!=Default) is NOT trimmed or bridged.
         assert_eq!(texts[0], "User prompt");
-        assert_eq!(texts[1], "");
-        assert_eq!(texts[2], "● Ran 1 command [+1]");
-        assert_eq!(texts[3], ""); // styled blank preserved!
-        assert_eq!(texts[4], "● Explored 2 files");
-        assert_eq!(texts[5], "");
-        assert_eq!(texts[6], "Reply");
+        assert_eq!(texts[1], "● Ran 1 command [+1]");
+        assert_eq!(texts[2], ""); // styled blank preserved!
+        assert_eq!(texts[3], "● Explored 2 files");
+        assert_eq!(texts[4], "Reply");
+    }
+
+    #[test]
+    fn trims_outer_blanks_around_single_process_summary_while_protecting_cursor_double_blank_and_scrollback(
+    ) {
+        // 1. Single Antigravity summary flanked by blank lines compresses 3 rows -> 1 row,
+        // while a double blank above trims only the 1 adjacent padding row.
+        let mut p1 = vt100::Parser::new(nz(10), nz(90), 0);
+        p1.process(
+            concat!(
+                "Checking device state:\r\n",
+                "\r\n",
+                "\r\n",
+                "Ran 2 commands (cmd1 · cmd2) (ctrl+o to expand)\r\n",
+                "\r\n",
+                "Device is ready.\r\n",
+            )
+            .as_bytes(),
+        );
+        let v1 = build_compact_vt_view(
+            p1.screen_mut(),
+            0,
+            10,
+            90,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        let t1: Vec<String> = (0..v1.rows.len()).map(|i| row_text(&v1, i)).collect();
+        assert_eq!(t1[0], "Checking device state:");
+        assert_eq!(t1[1], ""); // second blank above is preserved
+        assert_eq!(t1[2], "Ran 2 commands (cmd1 · cmd2) (ctrl+o to expand)");
+        assert_eq!(t1[3], "Device is ready.");
+
+        // 2. Cursor sitting on an adjacent blank row is never trimmed.
+        let mut p2 = vt100::Parser::new(nz(6), nz(60), 0);
+        p2.process(
+            concat!(
+                "Ran 2 commands (cmd1) (ctrl+o to expand)\r\n",
+                "\r\n",
+                "Footer\r\n",
+                "\x1b[2;1H",
+            )
+            .as_bytes(),
+        );
+        let v2 =
+            build_compact_vt_view(p2.screen_mut(), 0, 6, 60, 0, false, false, &[], false, 0, 0)
+                .unwrap();
+        let t2: Vec<String> = (0..v2.rows.len()).map(|i| row_text(&v2, i)).collect();
+        assert_eq!(t2[0], "Ran 2 commands (cmd1) (ctrl+o to expand)");
+        assert_eq!(t2[1], "");
+        assert_eq!(t2[2], "Footer");
+        assert_eq!(v2.cursor_vis_row, Some(1));
+
+        // 3. Freed height from trimmed outer blanks pulls additional history from scrollback.
+        let mut p3 = vt100::Parser::new(nz(5), nz(60), 50);
+        for i in 1..=6 {
+            p3.process(format!("History {i}\r\n").as_bytes());
+        }
+        p3.process(
+            concat!(
+                "\r\n",
+                "Ran 2 commands (cmd1) (ctrl+o to expand)\r\n",
+                "\r\n",
+                "Done.\r\n",
+                "❯ ",
+            )
+            .as_bytes(),
+        );
+        let v3 =
+            build_compact_vt_view(p3.screen_mut(), 0, 5, 60, 0, false, false, &[], false, 0, 0)
+                .unwrap();
+        let t3: Vec<String> = (0..v3.rows.len()).map(|i| row_text(&v3, i)).collect();
+        assert_eq!(
+            t3,
+            vec![
+                "History 5",
+                "History 6",
+                "Ran 2 commands (cmd1) (ctrl+o to expand)",
+                "Done.",
+                "❯",
+            ]
+        );
+        assert_eq!(v3.cursor_vis_row, Some(4));
     }
 
     #[test]
@@ -1988,9 +2206,8 @@ mod tests {
             assert_eq!(texts[2], " ● Ran 1 command");
             assert_eq!(texts[3], "-old line");
             assert_eq!(texts[4], "+new line");
-            assert_eq!(texts[5], "");
-            assert_eq!(texts[6], "  ● Explored 2 files [+1]");
-            assert_eq!(texts[7], "❯");
+            assert_eq!(texts[5], "  ● Explored 2 files [+1]");
+            assert_eq!(texts[6], "❯");
             assert!(view.rows[1].diff_highlight.is_none());
             assert!(view.rows[2].diff_highlight.is_none());
             if eink_mode && eink_color {

@@ -13938,7 +13938,7 @@ mod tests {
         assert!(!buf_norm[(badge_x, 1)].modifier.contains(Modifier::ITALIC));
         assert_eq!(
             term_norm.get_cursor_position().unwrap(),
-            ratatui::layout::Position::new(2, 3)
+            ratatui::layout::Position::new(2, 2)
         );
 
         // 2. E-Ink mode: Carta 4-bit neutral LUT, zero DIM, spinner frozen to ◈, exact snapshot match
