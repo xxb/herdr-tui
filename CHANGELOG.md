@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.25.0](https://github.com/xxb/herdr-tui/compare/v0.24.0...v0.25.0) (2026-12-09)
+
+
+### Features
+
+* **compact:** trim outer safe-blank padding rows around compacted process blocks ([#155](https://github.com/xxb/herdr-tui/issues/155)) ([7aa707b](https://github.com/xxb/herdr-tui/commit/7aa707bd95d964b46355b5e43f41715ffcf9fe88))
+
+
+### Bug Fixes
+
+* **ui:** disable outer terminal line wrap (DECAWM) on alternate screen ([#156](https://github.com/xxb/herdr-tui/issues/156)) ([38df1f9](https://github.com/xxb/herdr-tui/commit/38df1f9c5514ab3010b5e0030e99a4190953d6e8))
+
 ## [0.24.0](https://github.com/xxb/herdr-tui/compare/v0.23.0...v0.24.0) (2026-12-08)
 
 
