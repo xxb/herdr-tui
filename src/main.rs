@@ -705,6 +705,7 @@ struct AttachedTerminal {
     sync_ctrl_str: Option<ControlStringKind>,
     sync_update_started: Option<Instant>,
     sync_update_buf: Vec<u8>,
+    sync_allow_osc52: bool,
     grapheme: GraphemeState,
     autowrap: bool,
     saved_autowrap: bool,
@@ -797,6 +798,7 @@ impl AttachedTerminal {
             sync_ctrl_str: None,
             sync_update_started: None,
             sync_update_buf: Vec::new(),
+            sync_allow_osc52: false,
             grapheme: GraphemeState::default(),
             autowrap: true,
             saved_autowrap: true,
@@ -858,8 +860,8 @@ impl AttachedTerminal {
         }
     }
 
-    fn finish_feed_osc_capture(&mut self) {
-        if !self.feed_osc_overflow {
+    fn finish_feed_osc_capture(&mut self, allow_osc52: bool) {
+        if allow_osc52 && !self.feed_osc_overflow {
             if let Some(text) = parse_osc52_clipboard_set(&self.feed_osc_buf) {
                 self.pending_osc52 = Some(text);
             }
@@ -963,31 +965,34 @@ impl AttachedTerminal {
     }
 
     fn flush_sync_update(&mut self) -> usize {
-        self.flush_sync_update_with_tail(&[])
+        self.flush_sync_update_with_tail(&[], self.sync_allow_osc52)
     }
 
-    fn flush_sync_update_with_tail(&mut self, tail: &[u8]) -> usize {
+    fn flush_sync_update_with_tail(&mut self, tail: &[u8], tail_allow_osc52: bool) -> usize {
         self.sync_update_started = None;
+        let buf_allow_osc52 = self.sync_allow_osc52;
+        self.sync_allow_osc52 = false;
         let buf = std::mem::take(&mut self.sync_update_buf);
         if buf.is_empty() && tail.is_empty() {
             return 0;
         }
         if !buf.is_empty() {
-            self.feed_sanitized_bytes(&buf);
+            self.feed_sanitized_bytes(&buf, buf_allow_osc52);
         }
         if !tail.is_empty() {
-            self.feed_sanitized_bytes(tail);
+            self.feed_sanitized_bytes(tail, tail_allow_osc52);
         }
         self.vt_seq = self.vt_seq.wrapping_add(1);
         buf.len().saturating_add(tail.len())
     }
 
-    fn append_sync_bytes(&mut self, bytes: &[u8]) -> usize {
+    fn append_sync_bytes(&mut self, bytes: &[u8], allow_osc52: bool) -> usize {
         if bytes.is_empty() {
             return 0;
         }
+        self.sync_allow_osc52 &= allow_osc52;
         if self.sync_update_buf.len().saturating_add(bytes.len()) >= SYNC_UPDATE_MAX_BYTES {
-            return self.flush_sync_update_with_tail(bytes);
+            return self.flush_sync_update_with_tail(bytes, allow_osc52);
         }
         self.sync_update_buf.extend_from_slice(bytes);
         0
@@ -998,10 +1003,22 @@ impl AttachedTerminal {
         let _ = self.process_vt_bytes_at(payload, Instant::now());
     }
 
+    #[cfg(test)]
+    fn process_vt_bytes_at(&mut self, payload: &[u8], now: Instant) -> usize {
+        self.process_vt_bytes_at_with_osc52(payload, now, true)
+    }
+
     /// Process incoming VT bytes, buffering Mode 2026 (`CSI ? 2026 h` .. `l`) frames
     /// until closed so intermediate cursor jumps are never rendered mid-frame.
+    /// `allow_osc52` records whether the terminal was active when `payload` arrived so
+    /// background OSC 52 writes buffered in a Mode 2026 frame cannot replay after tab switch.
     /// Returns the count of sanitized bytes committed to the VT parser (`0` when buffered).
-    fn process_vt_bytes_at(&mut self, payload: &[u8], now: Instant) -> usize {
+    fn process_vt_bytes_at_with_osc52(
+        &mut self,
+        payload: &[u8],
+        now: Instant,
+        allow_osc52: bool,
+    ) -> usize {
         let clean = sanitize_vt_stream(
             payload,
             &mut self.utf8_tail,
@@ -1015,7 +1032,7 @@ impl AttachedTerminal {
             && self.sync_ctrl_str.is_none()
             && !clean.contains(&0x1b)
         {
-            self.feed_sanitized_bytes(&clean);
+            self.feed_sanitized_bytes(&clean, allow_osc52);
             self.vt_seq = self.vt_seq.wrapping_add(1);
             return clean.len();
         }
@@ -1079,17 +1096,22 @@ impl AttachedTerminal {
                             if final_byte == b'h' && self.sync_update_started.is_none() {
                                 if seg_start < i {
                                     let chunk = &clean[seg_start..i];
-                                    self.feed_sanitized_bytes(chunk);
+                                    self.feed_sanitized_bytes(chunk, allow_osc52);
                                     self.vt_seq = self.vt_seq.wrapping_add(1);
                                     committed_bytes = committed_bytes.saturating_add(chunk.len());
                                 }
                                 self.sync_update_started = Some(now);
-                                committed_bytes = committed_bytes
-                                    .saturating_add(self.append_sync_bytes(&clean[i..=p]));
+                                self.sync_allow_osc52 = allow_osc52;
+                                committed_bytes = committed_bytes.saturating_add(
+                                    self.append_sync_bytes(&clean[i..=p], allow_osc52),
+                                );
                                 seg_start = p + 1;
                             } else if final_byte == b'l' && self.sync_update_started.is_some() {
                                 committed_bytes = committed_bytes.saturating_add(
-                                    self.flush_sync_update_with_tail(&clean[seg_start..=p]),
+                                    self.flush_sync_update_with_tail(
+                                        &clean[seg_start..=p],
+                                        allow_osc52,
+                                    ),
                                 );
                                 seg_start = p + 1;
                             }
@@ -1098,9 +1120,11 @@ impl AttachedTerminal {
                             && final_byte == b'p'
                             && self.sync_update_started.is_some()
                         {
-                            committed_bytes = committed_bytes.saturating_add(
-                                self.flush_sync_update_with_tail(&clean[seg_start..=p]),
-                            );
+                            committed_bytes =
+                                committed_bytes.saturating_add(self.flush_sync_update_with_tail(
+                                    &clean[seg_start..=p],
+                                    allow_osc52,
+                                ));
                             seg_start = p + 1;
                         }
                         i = p + 1;
@@ -1117,7 +1141,7 @@ impl AttachedTerminal {
                 if e < clean.len() && (0x30..=0x7E).contains(&clean[e]) {
                     if e == i + 1 && clean[e] == b'c' && self.sync_update_started.is_some() {
                         committed_bytes = committed_bytes.saturating_add(
-                            self.flush_sync_update_with_tail(&clean[seg_start..=e]),
+                            self.flush_sync_update_with_tail(&clean[seg_start..=e], allow_osc52),
                         );
                         seg_start = e + 1;
                     }
@@ -1129,11 +1153,11 @@ impl AttachedTerminal {
         }
 
         if self.sync_update_started.is_some() {
-            committed_bytes =
-                committed_bytes.saturating_add(self.append_sync_bytes(&clean[seg_start..]));
+            committed_bytes = committed_bytes
+                .saturating_add(self.append_sync_bytes(&clean[seg_start..], allow_osc52));
         } else if seg_start < clean.len() {
             let tail = &clean[seg_start..];
-            self.feed_sanitized_bytes(tail);
+            self.feed_sanitized_bytes(tail, allow_osc52);
             self.vt_seq = self.vt_seq.wrapping_add(1);
             committed_bytes = committed_bytes.saturating_add(tail.len());
         }
@@ -1191,7 +1215,7 @@ impl AttachedTerminal {
         }
     }
 
-    fn feed_sanitized_bytes(&mut self, clean: &[u8]) {
+    fn feed_sanitized_bytes(&mut self, clean: &[u8], allow_osc52: bool) {
         let mut plain_start = 0usize;
         let mut i = 0usize;
 
@@ -1202,7 +1226,7 @@ impl AttachedTerminal {
                     if self.feed_osc_esc_pending {
                         self.feed_osc_esc_pending = false;
                         if b == b'\\' {
-                            self.finish_feed_osc_capture();
+                            self.finish_feed_osc_capture(allow_osc52);
                             self.feed_ctrl_str = None;
                             i += 1;
                             continue;
@@ -1223,7 +1247,7 @@ impl AttachedTerminal {
                         continue;
                     }
                     if b == 0x07 {
-                        self.finish_feed_osc_capture();
+                        self.finish_feed_osc_capture(allow_osc52);
                         self.feed_ctrl_str = None;
                         i += 1;
                         continue;
@@ -1237,7 +1261,7 @@ impl AttachedTerminal {
                     if b == 0x1b {
                         if i + 1 < clean.len() {
                             if clean[i + 1] == b'\\' {
-                                self.finish_feed_osc_capture();
+                                self.finish_feed_osc_capture(allow_osc52);
                                 self.feed_ctrl_str = None;
                                 i += 2;
                                 continue;
@@ -1251,7 +1275,11 @@ impl AttachedTerminal {
                             continue;
                         }
                     } else {
-                        self.push_feed_osc_byte(b);
+                        if allow_osc52 {
+                            self.push_feed_osc_byte(b);
+                        } else {
+                            self.feed_osc_overflow = true;
+                        }
                         i += 1;
                         continue;
                     }
@@ -6103,7 +6131,8 @@ fn run_app_loop(
                             .values_mut()
                             .find(|a| a.channel == channel)
                             .map_or(0, |att| {
-                                let n = att.process_vt_bytes_at(&data, now_vt);
+                                let n =
+                                    att.process_vt_bytes_at_with_osc52(&data, now_vt, is_active);
                                 if is_active {
                                     forwarded_osc52 = att.take_pending_osc52();
                                 } else {
@@ -15414,5 +15443,27 @@ mod tests {
             &mut pty_pacer,
         );
         assert_eq!(forwarded.as_deref(), Some(path));
+
+        // 5. Inactive tab's Mode 2026 buffered OSC 52 must NOT replay after switching focus to it
+        let mut bg = AttachedTerminal::new(2, 80, 24);
+        assert_eq!(
+            bg.process_vt_bytes_at_with_osc52(sync_payload.as_bytes(), t0, false),
+            0
+        );
+        map.insert("t2".to_string(), bg);
+        let replayed = flush_expired_sync_updates(
+            &mut map,
+            Some("t2"),
+            t0 + SYNC_UPDATE_TIMEOUT,
+            &Modal::None,
+            false,
+            Duration::from_millis(250),
+            true,
+            None,
+            &mut dirty,
+            &mut pty_dirty,
+            &mut pty_pacer,
+        );
+        assert_eq!(replayed, None);
     }
 }
