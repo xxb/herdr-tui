@@ -698,14 +698,10 @@ struct AttachedTerminal {
     utf8_tail: Vec<u8>,
     sanitize_ctrl_str: Option<ControlStringKind>,
     feed_ctrl_str: Option<ControlStringKind>,
-    feed_osc_buf: Vec<u8>,
-    feed_osc_overflow: bool,
-    feed_osc_esc_pending: bool,
-    pending_osc52: Option<String>,
+    osc52_capture: Osc52Capture,
     sync_ctrl_str: Option<ControlStringKind>,
     sync_update_started: Option<Instant>,
     sync_update_buf: Vec<u8>,
-    sync_allow_osc52: bool,
     grapheme: GraphemeState,
     autowrap: bool,
     saved_autowrap: bool,
@@ -726,6 +722,163 @@ struct AttachedTerminal {
 const VIEWPORT_FENCE_LOOKBACK: usize = 200;
 const MAX_KITTY_STACK_DEPTH: usize = 32;
 const MAX_OSC52_CAPTURE_BYTES: usize = 131_072;
+
+#[derive(Default)]
+struct Osc52Capture {
+    ctrl_str: Option<ControlStringKind>,
+    buf: Vec<u8>,
+    overflow: bool,
+    esc_pending: bool,
+    eligible: bool,
+    pending: Option<String>,
+}
+
+impl Osc52Capture {
+    fn reset_active(&mut self) {
+        self.buf.clear();
+        self.overflow = false;
+        self.esc_pending = false;
+        self.eligible = false;
+    }
+
+    fn push_byte(&mut self, b: u8) {
+        if self.overflow || !self.eligible {
+            return;
+        }
+        if self.buf.len() < 3 {
+            self.buf.push(b);
+            if self.buf.len() == 3 && self.buf.as_slice() != b"52;" {
+                self.buf.clear();
+                self.overflow = true;
+            }
+        } else if self.buf.len() < MAX_OSC52_CAPTURE_BYTES {
+            self.buf.push(b);
+        } else {
+            self.buf.clear();
+            self.overflow = true;
+        }
+    }
+
+    fn finish_osc(&mut self, allow_osc52: bool) {
+        if allow_osc52 && self.eligible && !self.overflow {
+            if let Some(text) = parse_osc52_clipboard_set(&self.buf) {
+                self.pending = Some(text);
+            }
+        }
+        self.reset_active();
+    }
+
+    /// Scans incoming sanitized VT bytes at receive time so focus eligibility is
+    /// evaluated per OSC 52 sequence independently of Mode 2026 render buffering.
+    fn feed(&mut self, clean: &[u8], allow_osc52: bool) {
+        let mut i = 0usize;
+        while i < clean.len() {
+            if let Some(kind) = self.ctrl_str {
+                let b = clean[i];
+                if kind == ControlStringKind::Osc {
+                    if self.esc_pending {
+                        self.esc_pending = false;
+                        if b == b'\\' {
+                            self.finish_osc(allow_osc52);
+                            self.ctrl_str = None;
+                            i += 1;
+                            continue;
+                        }
+                        self.reset_active();
+                        if b == b']' {
+                            self.ctrl_str = Some(ControlStringKind::Osc);
+                            self.eligible = allow_osc52;
+                            i += 1;
+                            continue;
+                        }
+                        if matches!(b, b'P' | b'X' | b'^' | b'_') {
+                            self.ctrl_str = Some(ControlStringKind::StOnly);
+                            i += 1;
+                            continue;
+                        }
+                        self.ctrl_str = None;
+                        i += 1;
+                        continue;
+                    }
+                    if b == 0x07 {
+                        self.finish_osc(allow_osc52);
+                        self.ctrl_str = None;
+                        i += 1;
+                        continue;
+                    }
+                    if b == 0x18 || b == 0x1a {
+                        self.reset_active();
+                        self.ctrl_str = None;
+                        i += 1;
+                        continue;
+                    }
+                    if b == 0x1b {
+                        if i + 1 < clean.len() {
+                            if clean[i + 1] == b'\\' {
+                                self.finish_osc(allow_osc52);
+                                self.ctrl_str = None;
+                                i += 2;
+                                continue;
+                            }
+                            self.reset_active();
+                            self.ctrl_str = None;
+                        } else {
+                            self.esc_pending = true;
+                            i += 1;
+                            continue;
+                        }
+                    } else {
+                        self.eligible &= allow_osc52;
+                        self.push_byte(b);
+                        i += 1;
+                        continue;
+                    }
+                } else {
+                    if b == 0x18 || b == 0x1a {
+                        self.ctrl_str = None;
+                        i += 1;
+                        continue;
+                    }
+                    if b == 0x1b {
+                        self.ctrl_str = None;
+                        if i + 1 < clean.len() && clean[i + 1] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                    } else {
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+
+            if clean[i] == 0x1b && i + 1 < clean.len() {
+                let next = clean[i + 1];
+                if next == b']' {
+                    self.ctrl_str = Some(ControlStringKind::Osc);
+                    self.reset_active();
+                    self.eligible = allow_osc52;
+                    i += 2;
+                    continue;
+                }
+                if matches!(next, b'P' | b'X' | b'^' | b'_') {
+                    self.ctrl_str = Some(ControlStringKind::StOnly);
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn take_pending(&mut self) -> Option<String> {
+        self.pending.take()
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+}
 
 fn parse_first_usize_param(bytes: &[u8]) -> Option<usize> {
     let first = bytes.split(|&b| b == b';').next()?;
@@ -791,14 +944,10 @@ impl AttachedTerminal {
             utf8_tail: Vec::new(),
             sanitize_ctrl_str: None,
             feed_ctrl_str: None,
-            feed_osc_buf: Vec::new(),
-            feed_osc_overflow: false,
-            feed_osc_esc_pending: false,
-            pending_osc52: None,
+            osc52_capture: Osc52Capture::default(),
             sync_ctrl_str: None,
             sync_update_started: None,
             sync_update_buf: Vec::new(),
-            sync_allow_osc52: false,
             grapheme: GraphemeState::default(),
             autowrap: true,
             saved_autowrap: true,
@@ -836,45 +985,12 @@ impl AttachedTerminal {
         self.kitty_alt_stack.clear();
     }
 
-    fn reset_feed_osc_capture(&mut self) {
-        self.feed_osc_buf.clear();
-        self.feed_osc_overflow = false;
-        self.feed_osc_esc_pending = false;
-    }
-
-    fn push_feed_osc_byte(&mut self, b: u8) {
-        if self.feed_osc_overflow {
-            return;
-        }
-        if self.feed_osc_buf.len() < 3 {
-            self.feed_osc_buf.push(b);
-            if self.feed_osc_buf.len() == 3 && self.feed_osc_buf.as_slice() != b"52;" {
-                self.feed_osc_buf.clear();
-                self.feed_osc_overflow = true;
-            }
-        } else if self.feed_osc_buf.len() < MAX_OSC52_CAPTURE_BYTES {
-            self.feed_osc_buf.push(b);
-        } else {
-            self.feed_osc_buf.clear();
-            self.feed_osc_overflow = true;
-        }
-    }
-
-    fn finish_feed_osc_capture(&mut self, allow_osc52: bool) {
-        if allow_osc52 && !self.feed_osc_overflow {
-            if let Some(text) = parse_osc52_clipboard_set(&self.feed_osc_buf) {
-                self.pending_osc52 = Some(text);
-            }
-        }
-        self.reset_feed_osc_capture();
-    }
-
     fn take_pending_osc52(&mut self) -> Option<String> {
-        self.pending_osc52.take()
+        self.osc52_capture.take_pending()
     }
 
     fn clear_pending_osc52(&mut self) {
-        self.pending_osc52 = None;
+        self.osc52_capture.clear_pending();
     }
 
     fn handle_keyboard_protocol_csi(&mut self, params: &[u8], final_byte: u8) {
@@ -965,34 +1081,31 @@ impl AttachedTerminal {
     }
 
     fn flush_sync_update(&mut self) -> usize {
-        self.flush_sync_update_with_tail(&[], self.sync_allow_osc52)
+        self.flush_sync_update_with_tail(&[])
     }
 
-    fn flush_sync_update_with_tail(&mut self, tail: &[u8], tail_allow_osc52: bool) -> usize {
+    fn flush_sync_update_with_tail(&mut self, tail: &[u8]) -> usize {
         self.sync_update_started = None;
-        let buf_allow_osc52 = self.sync_allow_osc52;
-        self.sync_allow_osc52 = false;
         let buf = std::mem::take(&mut self.sync_update_buf);
         if buf.is_empty() && tail.is_empty() {
             return 0;
         }
         if !buf.is_empty() {
-            self.feed_sanitized_bytes(&buf, buf_allow_osc52);
+            self.feed_sanitized_bytes(&buf);
         }
         if !tail.is_empty() {
-            self.feed_sanitized_bytes(tail, tail_allow_osc52);
+            self.feed_sanitized_bytes(tail);
         }
         self.vt_seq = self.vt_seq.wrapping_add(1);
         buf.len().saturating_add(tail.len())
     }
 
-    fn append_sync_bytes(&mut self, bytes: &[u8], allow_osc52: bool) -> usize {
+    fn append_sync_bytes(&mut self, bytes: &[u8]) -> usize {
         if bytes.is_empty() {
             return 0;
         }
-        self.sync_allow_osc52 &= allow_osc52;
         if self.sync_update_buf.len().saturating_add(bytes.len()) >= SYNC_UPDATE_MAX_BYTES {
-            return self.flush_sync_update_with_tail(bytes, allow_osc52);
+            return self.flush_sync_update_with_tail(bytes);
         }
         self.sync_update_buf.extend_from_slice(bytes);
         0
@@ -1008,10 +1121,9 @@ impl AttachedTerminal {
         self.process_vt_bytes_at_with_osc52(payload, now, true)
     }
 
-    /// Process incoming VT bytes, buffering Mode 2026 (`CSI ? 2026 h` .. `l`) frames
-    /// until closed so intermediate cursor jumps are never rendered mid-frame.
-    /// `allow_osc52` records whether the terminal was active when `payload` arrived so
-    /// background OSC 52 writes buffered in a Mode 2026 frame cannot replay after tab switch.
+    /// Process incoming VT bytes, capturing OSC 52 clipboard writes at receive time
+    /// according to `allow_osc52` and buffering Mode 2026 (`CSI ? 2026 h` .. `l`) render
+    /// frames until closed so intermediate cursor jumps are never rendered mid-frame.
     /// Returns the count of sanitized bytes committed to the VT parser (`0` when buffered).
     fn process_vt_bytes_at_with_osc52(
         &mut self,
@@ -1028,11 +1140,12 @@ impl AttachedTerminal {
         if clean.is_empty() {
             return 0;
         }
+        self.osc52_capture.feed(&clean, allow_osc52);
         if self.sync_update_started.is_none()
             && self.sync_ctrl_str.is_none()
             && !clean.contains(&0x1b)
         {
-            self.feed_sanitized_bytes(&clean, allow_osc52);
+            self.feed_sanitized_bytes(&clean);
             self.vt_seq = self.vt_seq.wrapping_add(1);
             return clean.len();
         }
@@ -1096,22 +1209,17 @@ impl AttachedTerminal {
                             if final_byte == b'h' && self.sync_update_started.is_none() {
                                 if seg_start < i {
                                     let chunk = &clean[seg_start..i];
-                                    self.feed_sanitized_bytes(chunk, allow_osc52);
+                                    self.feed_sanitized_bytes(chunk);
                                     self.vt_seq = self.vt_seq.wrapping_add(1);
                                     committed_bytes = committed_bytes.saturating_add(chunk.len());
                                 }
                                 self.sync_update_started = Some(now);
-                                self.sync_allow_osc52 = allow_osc52;
-                                committed_bytes = committed_bytes.saturating_add(
-                                    self.append_sync_bytes(&clean[i..=p], allow_osc52),
-                                );
+                                committed_bytes = committed_bytes
+                                    .saturating_add(self.append_sync_bytes(&clean[i..=p]));
                                 seg_start = p + 1;
                             } else if final_byte == b'l' && self.sync_update_started.is_some() {
                                 committed_bytes = committed_bytes.saturating_add(
-                                    self.flush_sync_update_with_tail(
-                                        &clean[seg_start..=p],
-                                        allow_osc52,
-                                    ),
+                                    self.flush_sync_update_with_tail(&clean[seg_start..=p]),
                                 );
                                 seg_start = p + 1;
                             }
@@ -1120,11 +1228,9 @@ impl AttachedTerminal {
                             && final_byte == b'p'
                             && self.sync_update_started.is_some()
                         {
-                            committed_bytes =
-                                committed_bytes.saturating_add(self.flush_sync_update_with_tail(
-                                    &clean[seg_start..=p],
-                                    allow_osc52,
-                                ));
+                            committed_bytes = committed_bytes.saturating_add(
+                                self.flush_sync_update_with_tail(&clean[seg_start..=p]),
+                            );
                             seg_start = p + 1;
                         }
                         i = p + 1;
@@ -1141,7 +1247,7 @@ impl AttachedTerminal {
                 if e < clean.len() && (0x30..=0x7E).contains(&clean[e]) {
                     if e == i + 1 && clean[e] == b'c' && self.sync_update_started.is_some() {
                         committed_bytes = committed_bytes.saturating_add(
-                            self.flush_sync_update_with_tail(&clean[seg_start..=e], allow_osc52),
+                            self.flush_sync_update_with_tail(&clean[seg_start..=e]),
                         );
                         seg_start = e + 1;
                     }
@@ -1153,11 +1259,11 @@ impl AttachedTerminal {
         }
 
         if self.sync_update_started.is_some() {
-            committed_bytes = committed_bytes
-                .saturating_add(self.append_sync_bytes(&clean[seg_start..], allow_osc52));
+            committed_bytes =
+                committed_bytes.saturating_add(self.append_sync_bytes(&clean[seg_start..]));
         } else if seg_start < clean.len() {
             let tail = &clean[seg_start..];
-            self.feed_sanitized_bytes(tail, allow_osc52);
+            self.feed_sanitized_bytes(tail);
             self.vt_seq = self.vt_seq.wrapping_add(1);
             committed_bytes = committed_bytes.saturating_add(tail.len());
         }
@@ -1215,91 +1321,28 @@ impl AttachedTerminal {
         }
     }
 
-    fn feed_sanitized_bytes(&mut self, clean: &[u8], allow_osc52: bool) {
+    fn feed_sanitized_bytes(&mut self, clean: &[u8]) {
         let mut plain_start = 0usize;
         let mut i = 0usize;
 
         while i < clean.len() {
             if let Some(kind) = self.feed_ctrl_str {
                 let b = clean[i];
-                if kind == ControlStringKind::Osc {
-                    if self.feed_osc_esc_pending {
-                        self.feed_osc_esc_pending = false;
-                        if b == b'\\' {
-                            self.finish_feed_osc_capture(allow_osc52);
-                            self.feed_ctrl_str = None;
-                            i += 1;
-                            continue;
-                        }
-                        self.reset_feed_osc_capture();
-                        if b == b']' {
-                            self.feed_ctrl_str = Some(ControlStringKind::Osc);
-                            i += 1;
-                            continue;
-                        }
-                        if matches!(b, b'P' | b'X' | b'^' | b'_') {
-                            self.feed_ctrl_str = Some(ControlStringKind::StOnly);
-                            i += 1;
-                            continue;
-                        }
-                        self.feed_ctrl_str = None;
-                        i += 1;
+                if (kind == ControlStringKind::Osc && b == 0x07) || b == 0x18 || b == 0x1a {
+                    self.feed_ctrl_str = None;
+                    i += 1;
+                    continue;
+                }
+                if b == 0x1b {
+                    self.feed_ctrl_str = None;
+                    if i + 1 < clean.len() && clean[i + 1] == b'\\' {
+                        i += 2;
                         continue;
                     }
-                    if b == 0x07 {
-                        self.finish_feed_osc_capture(allow_osc52);
-                        self.feed_ctrl_str = None;
-                        i += 1;
-                        continue;
-                    }
-                    if b == 0x18 || b == 0x1a {
-                        self.reset_feed_osc_capture();
-                        self.feed_ctrl_str = None;
-                        i += 1;
-                        continue;
-                    }
-                    if b == 0x1b {
-                        if i + 1 < clean.len() {
-                            if clean[i + 1] == b'\\' {
-                                self.finish_feed_osc_capture(allow_osc52);
-                                self.feed_ctrl_str = None;
-                                i += 2;
-                                continue;
-                            }
-                            self.reset_feed_osc_capture();
-                            self.feed_ctrl_str = None;
-                            // Unclosed OSC interrupted by a new ESC introducer; fall through.
-                        } else {
-                            self.feed_osc_esc_pending = true;
-                            i += 1;
-                            continue;
-                        }
-                    } else {
-                        if allow_osc52 {
-                            self.push_feed_osc_byte(b);
-                        } else {
-                            self.feed_osc_overflow = true;
-                        }
-                        i += 1;
-                        continue;
-                    }
+                    // Unclosed control string interrupted by a new ESC introducer; fall through.
                 } else {
-                    if b == 0x18 || b == 0x1a {
-                        self.feed_ctrl_str = None;
-                        i += 1;
-                        continue;
-                    }
-                    if b == 0x1b {
-                        self.feed_ctrl_str = None;
-                        if i + 1 < clean.len() && clean[i + 1] == b'\\' {
-                            i += 2;
-                            continue;
-                        }
-                        // Unclosed control string interrupted by a new ESC introducer; fall through.
-                    } else {
-                        i += 1;
-                        continue;
-                    }
+                    i += 1;
+                    continue;
                 }
             }
 
@@ -1311,7 +1354,6 @@ impl AttachedTerminal {
                 let next = clean[i + 1];
                 if next == b']' {
                     self.feed_ctrl_str = Some(ControlStringKind::Osc);
-                    self.reset_feed_osc_capture();
                     i += 2;
                     continue;
                 }
@@ -1343,7 +1385,6 @@ impl AttachedTerminal {
                             }
                             apply_decstr(&mut self.parser);
                             self.reset_keyboard_modes();
-                            self.reset_feed_osc_capture();
                             self.autowrap = true;
                             self.saved_autowrap = true;
                             self.dropped_wide_at_margin = false;
@@ -3614,21 +3655,12 @@ fn flush_expired_sync_updates(
     dirty: &mut bool,
     pty_dirty: &mut bool,
     pty_pacer: &mut PtyOutputPacer,
-) -> Option<String> {
-    let mut forwarded_osc52 = None;
+) {
     for (addr, att) in attached_map.iter_mut() {
         if att.sync_update_deadline().is_some_and(|d| now >= d) {
             let flushed = att.flush_sync_update();
-            let is_active = active_addr == Some(addr.as_str());
-            if is_active {
-                if let Some(text) = att.take_pending_osc52() {
-                    forwarded_osc52 = Some(text);
-                }
-            } else {
-                att.clear_pending_osc52();
-            }
             if flushed > 0
-                && is_active
+                && active_addr == Some(addr.as_str())
                 && !matches!(modal, Modal::TabOverview { .. } | Modal::Reader { .. })
             {
                 schedule_active_pty_redraw(
@@ -3647,7 +3679,6 @@ fn flush_expired_sync_updates(
             }
         }
     }
-    forwarded_osc52
 }
 
 fn should_keep_pty_height_locked(att: &AttachedTerminal, new_cols: u16, new_rows: u16) -> bool {
@@ -5719,7 +5750,7 @@ fn run_app_loop(
             &mut pending_reader_rpc,
             &mut dirty,
         );
-        if let Some(copied_text) = flush_expired_sync_updates(
+        flush_expired_sync_updates(
             attached_map,
             active_addr.as_deref(),
             now,
@@ -5731,12 +5762,7 @@ fn run_app_loop(
             &mut dirty,
             &mut pty_dirty,
             &mut pty_pacer,
-        ) {
-            clipboard_buffer = copied_text.clone();
-            copy_to_clipboard(&copied_text);
-            copied_until = Some(now + Duration::from_secs(2));
-            dirty = true;
-        }
+        );
         if pending_pty_resize.is_none() {
             let cur_term_rect = compute_terminal_rect_with_bottom_bar(
                 Rect::new(0, 0, cur_size.0, cur_size.1),
@@ -6014,7 +6040,7 @@ fn run_app_loop(
                             &mut pending_reader_rpc,
                             &mut dirty,
                         );
-                        if let Some(copied_text) = flush_expired_sync_updates(
+                        flush_expired_sync_updates(
                             attached_map,
                             active_addr.as_deref(),
                             after,
@@ -6026,12 +6052,7 @@ fn run_app_loop(
                             &mut dirty,
                             &mut pty_dirty,
                             &mut pty_pacer,
-                        ) {
-                            clipboard_buffer = copied_text.clone();
-                            copy_to_clipboard(&copied_text);
-                            copied_until = Some(after + Duration::from_secs(2));
-                            dirty = true;
-                        }
+                        );
                         if pending_pty_resize.is_none() {
                             let cur_term_rect = compute_terminal_rect_with_bottom_bar(
                                 Rect::new(0, 0, cur_size.0, cur_size.1),
@@ -15417,53 +15438,33 @@ mod tests {
         att.process_vt_bytes(b"\x1b]52;c;not!valid*base64\x07");
         att.process_vt_bytes(b"\x1b]0;window title\x07");
         assert_eq!(att.take_pending_osc52(), None);
-        assert!(att.feed_osc_buf.is_empty());
+        assert!(att.osc52_capture.buf.is_empty());
 
-        // 4. OSC 52 buffered inside Mode 2026 sync update is returned when expired sync flushes
-        let mut map = BTreeMap::new();
+        // 4. OSC 52 inside Mode 2026 sync update is captured immediately at receive time
         let t0 = Instant::now();
         let sync_payload = format!("\x1b[?2026h\x1b]52;p;{b64}\x07");
         assert_eq!(att.process_vt_bytes_at(sync_payload.as_bytes(), t0), 0);
-        assert_eq!(att.take_pending_osc52(), None);
-        map.insert("t1".to_string(), att);
-        let mut dirty = false;
-        let mut pty_dirty = false;
-        let mut pty_pacer = PtyOutputPacer::default();
-        let forwarded = flush_expired_sync_updates(
-            &mut map,
-            Some("t1"),
-            t0 + SYNC_UPDATE_TIMEOUT,
-            &Modal::None,
-            false,
-            Duration::from_millis(250),
-            true,
-            None,
-            &mut dirty,
-            &mut pty_dirty,
-            &mut pty_pacer,
-        );
-        assert_eq!(forwarded.as_deref(), Some(path));
+        assert_eq!(att.take_pending_osc52().as_deref(), Some(path));
 
-        // 5. Inactive tab's Mode 2026 buffered OSC 52 must NOT replay after switching focus to it
+        // 5. Inactive tab's Mode 2026 OSC 52 is discarded at receive time, while a later
+        //    OSC 52 arriving after focus switches to that tab inside the same frame succeeds.
         let mut bg = AttachedTerminal::new(2, 80, 24);
         assert_eq!(
             bg.process_vt_bytes_at_with_osc52(sync_payload.as_bytes(), t0, false),
             0
         );
-        map.insert("t2".to_string(), bg);
-        let replayed = flush_expired_sync_updates(
-            &mut map,
-            Some("t2"),
-            t0 + SYNC_UPDATE_TIMEOUT,
-            &Modal::None,
-            false,
-            Duration::from_millis(250),
-            true,
-            None,
-            &mut dirty,
-            &mut pty_dirty,
-            &mut pty_pacer,
+        assert_eq!(bg.take_pending_osc52(), None);
+
+        let focused_path = "/tmp/active.txt";
+        let focused_b64 = base64_encode(focused_path.as_bytes());
+        assert_eq!(
+            bg.process_vt_bytes_at_with_osc52(
+                format!("\x1b]52;c;{focused_b64}\x07").as_bytes(),
+                t0,
+                true,
+            ),
+            0
         );
-        assert_eq!(replayed, None);
+        assert_eq!(bg.take_pending_osc52().as_deref(), Some(focused_path));
     }
 }
