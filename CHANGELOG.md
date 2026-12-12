@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.1](https://github.com/xxb/herdr-tui/compare/v0.25.0...v0.25.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **osc52:** forward active terminal OSC 52 clipboard writes to outer client ([#159](https://github.com/xxb/herdr-tui/issues/159)) ([63ae41e](https://github.com/xxb/herdr-tui/commit/63ae41eb142c15ea0344fe4071fbf53d29e7e2ff))
+
 ## [0.25.0](https://github.com/xxb/herdr-tui/compare/v0.24.0...v0.25.0) (2026-12-09)
 
 
