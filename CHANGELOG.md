@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.2](https://github.com/xxb/herdr-tui/compare/v0.25.1...v0.25.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **ui:** force full clear on coalesced same-size SIGWINCH resize ([#162](https://github.com/xxb/herdr-tui/issues/162)) ([d47a84b](https://github.com/xxb/herdr-tui/commit/d47a84b4611d6eababd4b9e1dfd296b388c29786))
+
 ## [0.25.1](https://github.com/xxb/herdr-tui/compare/v0.25.0...v0.25.1) (2026-12-12)
 
 
