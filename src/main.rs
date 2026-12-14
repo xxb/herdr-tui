@@ -5108,6 +5108,12 @@ fn handle_resize_event_with_bottom_bar(
     dirty: &mut bool,
 ) {
     if (w, h) == *cur_size {
+        *page_tap = None;
+        *reader_drag = None;
+        if pending_pty_resize.is_none() || !matches!(modal, Modal::None) {
+            *force_clear = true;
+            *dirty = true;
+        }
         return;
     }
     *cur_size = (w, h);
@@ -14539,6 +14545,119 @@ mod tests {
             dirty,
             "post-resize force_clear must bypass E-Ink zero-diff elision"
         );
+    }
+
+    #[test]
+    fn coalesced_same_size_resize_forces_outer_clear_without_pty_sigwinch() {
+        let mut attached_map = BTreeMap::new();
+        attached_map.insert(
+            "t1".to_string(),
+            AttachedTerminal::new_with_client_size(7, 90, 18, 90, 18),
+        );
+
+        let mut cur_size = (90u16, 19u16);
+        let mut sidebar_open = false;
+        let mut page_tap = Some(PendingPageTurnTap {
+            dir: HorizontalSwipeDir::Next,
+            start_col: 10,
+            start_row: 5,
+        });
+        let mut reader_drag = Some(4u16);
+        let mut modal = Modal::None;
+        let mut pending_pty_resize = None;
+        let mut need_sync_terminals = false;
+        let mut force_clear = false;
+        let mut dirty = false;
+        let t0 = Instant::now();
+
+        // 1. Coalesced SIGWINCH bounce (90x19 -> 90x17 -> 90x19) delivers same size (90, 19):
+        //    must force a full outer clear/redraw while keeping inner PTY size untouched.
+        handle_resize_event_with_bottom_bar(
+            90,
+            19,
+            t0,
+            &mut cur_size,
+            60,
+            &mut sidebar_open,
+            24,
+            false,
+            false,
+            &mut page_tap,
+            &mut reader_drag,
+            &mut modal,
+            &mut attached_map,
+            Some("t1"),
+            &mut pending_pty_resize,
+            &mut need_sync_terminals,
+            &mut force_clear,
+            &mut dirty,
+        );
+        assert!(force_clear);
+        assert!(dirty);
+        assert!(page_tap.is_none());
+        assert!(reader_drag.is_none());
+        assert_eq!(pending_pty_resize, None);
+        assert_eq!((attached_map["t1"].cols, attached_map["t1"].rows), (90, 18));
+
+        // 2. Same-size Event::Resize during an active pending PTY debounce in Modal::None
+        //    preserves the pending debounce without triggering a premature un-resized draw.
+        force_clear = false;
+        dirty = false;
+        let pending = Some(PendingPtyResize {
+            cols: 90,
+            rows: 20,
+            due: t0 + RESIZE_DEBOUNCE,
+        });
+        pending_pty_resize = pending;
+        handle_resize_event_with_bottom_bar(
+            90,
+            19,
+            t0 + Duration::from_millis(20),
+            &mut cur_size,
+            60,
+            &mut sidebar_open,
+            24,
+            false,
+            false,
+            &mut page_tap,
+            &mut reader_drag,
+            &mut modal,
+            &mut attached_map,
+            Some("t1"),
+            &mut pending_pty_resize,
+            &mut need_sync_terminals,
+            &mut force_clear,
+            &mut dirty,
+        );
+        assert_eq!(pending_pty_resize, pending);
+        assert!(!force_clear);
+        assert!(!dirty);
+
+        // 3. Same-size Event::Resize while a modal is open still forces an immediate clear/redraw.
+        modal = Modal::Help;
+        handle_resize_event_with_bottom_bar(
+            90,
+            19,
+            t0 + Duration::from_millis(40),
+            &mut cur_size,
+            60,
+            &mut sidebar_open,
+            24,
+            false,
+            false,
+            &mut page_tap,
+            &mut reader_drag,
+            &mut modal,
+            &mut attached_map,
+            Some("t1"),
+            &mut pending_pty_resize,
+            &mut need_sync_terminals,
+            &mut force_clear,
+            &mut dirty,
+        );
+        assert_eq!(pending_pty_resize, pending);
+        assert!(force_clear);
+        assert!(dirty);
     }
 
     #[test]
