@@ -8430,7 +8430,7 @@ fn handle_key_event_full_with_timestamps(
     }
 
     // 2. Prefix mode active (`Ctrl+b` pressed previously or `[^B]` tapped)
-    // Checked before `SpaceMenu`/`Help`/`TabOverview` so `^b b`, `^b ?`, and `^b p/n` behave cleanly.
+    // Checked before `SpaceMenu`/`Help`/`TabOverview` so `^b b`, `^b h`, and `^b p/n` behave cleanly.
     if *prefix_active {
         *prefix_active = false;
         if let Some(action) = match_prefix_action(&kev, prefix_spec) {
@@ -9328,6 +9328,7 @@ mod tests {
 
         let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
         let plain_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE);
+        let plain_h = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE);
         let qmark = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE);
 
         // First `^b b` opens `Modal::SpaceMenu`
@@ -9410,7 +9411,72 @@ mod tests {
         assert!(!prefix_active);
         assert_eq!(modal, Modal::None);
 
-        // `^b ?` opens `Modal::Help`, and a second `^b ?` closes it cleanly
+        // `^b h` opens `Modal::Help`, and a second `^b h` closes it cleanly
+        handle_key_event(
+            ctrl_b,
+            &core,
+            &mut world,
+            None,
+            prefix,
+            &mut sidebar_open,
+            &mut prefix_active,
+            &mut ctrl_active,
+            &mut alt_active,
+            &mut scrollback_offset,
+            &mut modal,
+            rect,
+        )
+        .unwrap();
+        handle_key_event(
+            plain_h,
+            &core,
+            &mut world,
+            None,
+            prefix,
+            &mut sidebar_open,
+            &mut prefix_active,
+            &mut ctrl_active,
+            &mut alt_active,
+            &mut scrollback_offset,
+            &mut modal,
+            rect,
+        )
+        .unwrap();
+        assert_eq!(modal, Modal::Help);
+
+        handle_key_event(
+            ctrl_b,
+            &core,
+            &mut world,
+            None,
+            prefix,
+            &mut sidebar_open,
+            &mut prefix_active,
+            &mut ctrl_active,
+            &mut alt_active,
+            &mut scrollback_offset,
+            &mut modal,
+            rect,
+        )
+        .unwrap();
+        handle_key_event(
+            plain_h,
+            &core,
+            &mut world,
+            None,
+            prefix,
+            &mut sidebar_open,
+            &mut prefix_active,
+            &mut ctrl_active,
+            &mut alt_active,
+            &mut scrollback_offset,
+            &mut modal,
+            rect,
+        )
+        .unwrap();
+        assert_eq!(modal, Modal::None);
+
+        // `^b ?` alias continues to open and close `Modal::Help` cleanly
         handle_key_event(
             ctrl_b,
             &core,

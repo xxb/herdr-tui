@@ -688,7 +688,7 @@ pub fn match_prefix_action(ev: &KeyEvent, prefix_spec: &str) -> Option<Action> {
         KeyCode::Char('a') => Some(Action::JumpAlertAgent),
         KeyCode::Char('o') => Some(Action::CyclePaneInTab),
         KeyCode::Char('[') => Some(Action::EnterScrollback),
-        KeyCode::Char('?') => Some(Action::ToggleHelp),
+        KeyCode::Char('h' | '?') => Some(Action::ToggleHelp),
         KeyCode::Char('e') => Some(Action::ToggleEink),
         KeyCode::Char('E') => Some(Action::ToggleEinkColor),
         KeyCode::Char('z') => Some(Action::ToggleCompact),
@@ -1062,6 +1062,21 @@ mod tests {
             match_prefix_action(&u_lower, "ctrl+b"),
             Some(Action::ToggleBottomBar)
         );
+
+        let h_lower = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE);
+        assert_eq!(
+            match_prefix_action(&h_lower, "ctrl+b"),
+            Some(Action::ToggleHelp)
+        );
+
+        let qmark = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE);
+        assert_eq!(
+            match_prefix_action(&qmark, "ctrl+b"),
+            Some(Action::ToggleHelp)
+        );
+
+        let h_upper = KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT);
+        assert_eq!(match_prefix_action(&h_upper, "ctrl+b"), None);
     }
 
     #[test]

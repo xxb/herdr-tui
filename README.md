@@ -9,7 +9,7 @@ Lightweight multi-tab TUI client for [`herdr-core` (`hc`)](https://github.com/he
 **English** | [简体中文](README.zh-CN.md)
 
 ```text
-[ ⏏ ] [ ▾ Work ] ╱ 1:codex  2:shell  [ + ]      [ ? ]
+[ ⏏ ] [ ▾ Work ] ╱ 1:codex  2:shell  [ + ]
 ──────────────────────────────────────────────────────
                   Terminal Viewport
 ──────────────────────────────────────────────────────
@@ -90,7 +90,7 @@ mkdir -p ~/.local/bin && install -m 755 target/release/hct ~/.local/bin/hct
 ## Highlights
 
 - **Real-Time Client Sync** — Spaces, tabs, and unread agent state stay synced with Herdr Desktop and Android.
-- **Theme-Aware Minimal Chrome** — 1-row transparent top bar (`[ ⏏ ] [ ▾ <space> ] ╱ Tabs [ + ] [ ? ]`) with accordion tab folding and a floating Space switcher popover; automatically follows your terminal's light or dark theme and subtly italicizes AI agent intermediate steps while leaving plain shells untouched.
+- **Theme-Aware Minimal Chrome** — 1-row transparent top bar (`[ ⏏ ] [ ▾ <space> ] ╱ Tabs [ + ]`) with accordion tab folding and a floating Space switcher popover; automatically follows your terminal's light or dark theme and subtly italicizes AI agent intermediate steps while leaving plain shells untouched.
 - **Focused Agent Quota Bar** — 1-row bottom bar displaying remaining quota or local usage for the focused agent (`Codex`, `Claude`, `OpenCode`, `Freebuff` remaining quota; `Antigravity` local session / 5h / today / 7d / 30d usage by default, or official remaining quota & exact context window via the opt-in `hct agy-bridge install` title hook) strictly from local files with no network requests or credential access, staying transparent when idle.
 - **Touch & Mobile SSH Friendly** — Drag to select and auto-copy over SSH (OSC 52), tap tabs and menus directly, swipe horizontally to switch tabs (or open the full-screen Tab Overview), and toggle dual floating draggable `+` cross pads (`hct --touch`).
 - **E-Ink Mode & Built-In Reader** — High-contrast monochrome mode (`hct -e`) with optional Kaleido color accents (`--eink-color`), spinner freezing, frame pacing, edge tab buttons, and a full-screen paginated Reader (`^b v`) with Clean/Full toggle for reading long AI responses comfortably.
@@ -133,7 +133,7 @@ allow_nested = false
 
 ## Shortcuts
 
-Default prefix is `Ctrl+b` (written `^b` below). Tap `[ ? ]` in the top-right corner anytime for interactive quick actions.
+Default prefix is `Ctrl+b` (written `^b` below). Press `^b h` anytime for interactive quick actions & help.
 
 ### Tabs & Spaces
 
@@ -155,17 +155,17 @@ Default prefix is `Ctrl+b` (written `^b` below). Tap `[ ? ]` in the top-right co
 |---|---|---|
 | Scrollback Mode | `^b [` | Mouse wheel up / down |
 | Page Up / Down | `^b PgUp` / `^b PgDn` | `Shift+PgUp` (`PgUp` / `PgDn` in scrollback) |
-| Built-In Reader | `^b v` | Tap `[ 📖 Reader ]` in `[ ? ]` (`c`/`f`/`Tab` Clean/Full, `r` refresh, `l` latest) |
-| E-Ink / Kaleido Mode | `^b e` / `^b E` | Tap in `[ ? ]` |
-| Compact Process Mode | `^b z` | Tap `[ ≡ Compact ]` in `[ ? ]` |
-| Toggle Bottom Status Bar | `^b u` | Tap `[ ▬ BotBar ]` in `[ ? ]` |
-| Clean Redraw | `^b r` | Tap `[ ↻ Redraw ]` in `[ ? ]` |
+| Built-In Reader | `^b v` | Tap `[ 📖 Reader ]` in `^b h` (`c`/`f`/`Tab` Clean/Full, `r` refresh, `l` latest) |
+| E-Ink / Kaleido Mode | `^b e` / `^b E` | Tap in `^b h` |
+| Compact Process Mode | `^b z` | Tap `[ ≡ Compact ]` in `^b h` |
+| Toggle Bottom Status Bar | `^b u` | Tap `[ ▬ BotBar ]` in `^b h` |
+| Clean Redraw | `^b r` | Tap `[ ↻ Redraw ]` in `^b h` |
 
 ### Session & Help
 
 | Action | Prefix (`Ctrl+b`) | Direct / Touch |
 |---|---|---|
-| Quick Actions & Help | `^b ?` | Tap `[ ? ]` |
+| Quick Actions & Help | `^b h` (`^b ?`) | — |
 | Detach (keep running) | `^b q` (`^b d`) | `Ctrl+\` or tap `[ ⏏ ]` |
 
 ---
