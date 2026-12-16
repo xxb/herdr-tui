@@ -1979,11 +1979,9 @@ fn render_top_tabbar(
 
     let detach_lbl = if rect.width < 48 { " ⏏ " } else { "  ⏏  " };
     let detach_w = detach_lbl.width() as u16;
-    let help_lbl = if rect.width < 48 { " ? " } else { "  ?  " };
-    let help_w = help_lbl.width() as u16;
     let plus_lbl = if rect.width < 48 { " + " } else { "  +  " };
     let plus_w = plus_lbl.width() as u16;
-    let avail_end = max_x.saturating_sub(help_w.min(rect.width.saturating_sub(4)));
+    let avail_end = max_x;
 
     // 0. Far Left: Detach button (`[ ⏏ ]`) — equivalent to `^b q` (`Action::Detach`)
     if detach_w > 0 && x + detach_w <= max_x {
@@ -2280,33 +2278,6 @@ fn render_top_tabbar(
                 height: rect.height,
             },
             target: HitTarget::NewTab,
-        });
-        x += plus_w;
-    }
-
-    // 4. Far Right: `[ ? ]` Quick Actions & Help button
-    let rx = max_x.saturating_sub(help_w);
-    if rx >= x && rx + help_w <= max_x {
-        let hstyle = if eink_mode {
-            Style::default()
-                .bg(EINK_SURFACE)
-                .fg(EINK_INK)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .bg(Color::Reset)
-                .fg(Color::Reset)
-                .add_modifier(Modifier::BOLD)
-        };
-        draw_touchbar_pill(buf, rx, rect, help_lbl, hstyle, false, eink_mode);
-        hits.push(HitRegion {
-            rect: Rect {
-                x: rx,
-                y: rect.y,
-                width: help_w,
-                height: rect.height,
-            },
-            target: HitTarget::ToggleHelp,
         });
     }
 
@@ -3882,7 +3853,7 @@ fn render_tab_overview_page(
         Color::Reset
     };
 
-    // Do NOT clear `hits`: Top Bar (`[ ⏏ ]`, `[ ▾ Space ]`, tab pills, `[ + ]`, `[ ? ]`)
+    // Do NOT clear `hits`: Top Bar (`[ ⏏ ]`, `[ ▾ Space ]`, tab pills, `[ + ]`)
     // remains live above `term_rect`. Push `ModalNoop` on `term_rect` first so item rows pushed
     // afterward take priority in `find_hit_target`.
     f.render_widget(
@@ -7132,15 +7103,15 @@ fn render_help_modal(
         Line::from("  Quick Fuzzy Switcher     ^b w          or  ^b f"),
         Line::from("  Jump Next Alert Agent    ^b a          (◉ blocked / ✓ done)"),
         Line::from("  Scrollback / History     ^b [          or  Tap [▼ BOT] on status bar"),
-        Line::from("  Page Up / Down           ^b PgUp / PgDn / Shift+PgUp (or in [ ? ])"),
+        Line::from("  Page Up / Down           ^b PgUp / PgDn / Shift+PgUp (or ^b h)"),
         Line::from("  E-Ink Mode / Redraw      ^b e (E-Ink) / ^b r (clean redraw)"),
         Line::from("  Kaleido Color Accent     ^b E (95% mono + 5% overprint accents)"),
         Line::from("  Compact / Bottom Bar     ^b z (compact) / ^b u (toggle bottom bar)"),
-        Line::from("  Built-In Reader          ^b v          or  Tap [ 📖 Reader ]"),
+        Line::from("  Reader / Help Panel      ^b v / Tap [ 📖 Reader ]  or  ^b h (help)"),
         Line::from("  Detach (keep running)    ^b q / ^b d   or  Ctrl+\\ / Tap [ ⏏ ]"),
         Line::from(""),
         Line::from(Span::styled(
-            "  Tap outside, [ ✕ ], Esc, Enter, or ? to close",
+            "  Tap outside, [ ✕ ], Esc, Enter, or ^b h to close",
             if eink_mode {
                 Style::default().fg(EINK_INK_MUTED)
             } else {
@@ -8076,16 +8047,14 @@ mod tests {
         assert!(!is_in_rect(Some(slop), slash_col + 1, 1));
         assert!(!is_in_rect(Some(slop), 7, 3));
 
-        // Top Bar exposes compact 1-row Tab pill, [ + ] (NewTab), and [ ? ] (ToggleHelp)
+        // Top Bar exposes compact 1-row Tab pill and [ + ] (NewTab) without a persistent [ ? ] button
         assert!(hits
             .iter()
             .any(|h| matches!(h.target, HitTarget::SelectTab { .. }) && h.rect.height == 1));
         assert!(hits
             .iter()
             .any(|h| h.target == HitTarget::NewTab && h.rect.height == 1 && h.rect.y == 0));
-        assert!(hits
-            .iter()
-            .any(|h| h.target == HitTarget::ToggleHelp && h.rect.height == 1 && h.rect.y == 0));
+        assert!(!hits.iter().any(|h| h.target == HitTarget::ToggleHelp));
 
         // On the compact 1-row Top Tab Bar, Row 0 holds pill labels + slash divider with
         // emphasized bottom underline on the active tab, and Row 1 belongs immediately to
@@ -8097,7 +8066,7 @@ mod tests {
         assert!(row0.contains('╱'));
         assert!(row0.contains("1:agent"));
         assert!(row0.contains('+'));
-        assert!(row0.contains('?'));
+        assert!(!row0.contains('?'));
         assert!(!row0.contains('●'));
         assert!(!row0.contains('○'));
         // Only the active Tab pill carries `Modifier::UNDERLINED` with `Color::Cyan`
@@ -9500,9 +9469,7 @@ mod tests {
         assert!(hits
             .iter()
             .any(|h| h.target == HitTarget::NewTab && h.rect.y == 0));
-        assert!(hits
-            .iter()
-            .any(|h| h.target == HitTarget::ToggleHelp && h.rect.y == 0));
+        assert!(!hits.iter().any(|h| h.target == HitTarget::ToggleHelp));
         assert!(hits
             .iter()
             .any(|h| h.target == HitTarget::NewTab && h.rect.y >= 1 && h.rect.y < 23));
@@ -10318,9 +10285,10 @@ mod tests {
         assert!(joined.contains("Detach hct (keep sessions running) (^b q)"));
         assert!(joined.contains("Open Space popover menu / + New Space"));
         assert!(joined.contains("^b n/p, Alt+Right/Left, Swipe, or [‹]/[›]"));
-        assert!(joined.contains("^b PgUp / PgDn / Shift+PgUp (or in [ ? ])"));
+        assert!(joined.contains("^b PgUp / PgDn / Shift+PgUp (or ^b h)"));
         assert!(joined.contains("Tap [ 📖 Reader ]"));
-        assert!(joined.contains("Tap outside, [ ✕ ], Esc, Enter, or ? to close"));
+        assert!(joined.contains("^b h (help)"));
+        assert!(joined.contains("Tap outside, [ ✕ ], Esc, Enter, or ^b h to close"));
     }
 
     #[test]
