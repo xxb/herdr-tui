@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.26.1](https://github.com/xxb/herdr-tui/compare/v0.26.0...v0.26.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **input,model:** support virtual-keyboard Enter in prompts and keep active space on new tab ([#168](https://github.com/xxb/herdr-tui/issues/168)) ([3c53433](https://github.com/xxb/herdr-tui/commit/3c53433989e8613a9da768661e7f3f0843c37895))
+
 ## [0.26.0](https://github.com/xxb/herdr-tui/compare/v0.25.2...v0.26.0) (2026-12-16)
 
 
