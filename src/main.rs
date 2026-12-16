@@ -3349,6 +3349,94 @@ fn read_clipboard_text(fallback: &str) -> String {
     fallback.to_string()
 }
 
+fn is_modal_enter_key(kev: &KeyEvent) -> bool {
+    let no_alt_super = !kev
+        .modifiers
+        .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META);
+    match kev.code {
+        KeyCode::Enter => true,
+        KeyCode::Char('\r' | '\n') => no_alt_super,
+        KeyCode::Char('j' | 'J' | 'm' | 'M') => {
+            no_alt_super && kev.modifiers.contains(KeyModifiers::CONTROL)
+        }
+        _ => false,
+    }
+}
+
+fn submit_prompt_modal(core: &CoreClient, world: &mut World, modal: &mut Modal) -> bool {
+    if let Modal::Prompt { kind, input } = std::mem::replace(modal, Modal::None) {
+        match kind {
+            PromptKind::RenameTab { tab_id } => {
+                let _ = world.rename_tab_by_id(core, &tab_id, &input);
+                false
+            }
+            PromptKind::RenameSpace { space_id } => {
+                let _ = world.rename_space_by_id(core, &space_id, &input);
+                false
+            }
+            PromptKind::NewSpace => {
+                let _ = world.create_new_space(core, &input);
+                true
+            }
+        }
+    } else {
+        false
+    }
+}
+
+fn confirm_fuzzy_selection(core: &CoreClient, world: &mut World, modal: &mut Modal) {
+    let (query, selected, selected_tab_id) = match std::mem::replace(modal, Modal::None) {
+        Modal::Fuzzy {
+            query,
+            selected,
+            selected_tab_id,
+        } => (query, selected, selected_tab_id),
+        other => {
+            *modal = other;
+            return;
+        }
+    };
+    let items = collect_fuzzy_items(world, &query);
+    let cur_sel = resolve_fuzzy_selection(&items, selected, selected_tab_id.as_deref());
+    let chosen = selected_tab_id
+        .as_deref()
+        .and_then(|tid| items.iter().find(|it| it.tab_id == tid))
+        .or_else(|| cur_sel.and_then(|idx| items.get(idx)));
+    if let Some(chosen) = chosen {
+        if world.select_tab_by_id(&chosen.space_id, &chosen.tab_id) {
+            world.mark_active_seen(core);
+        }
+    }
+}
+
+fn confirm_tab_overview_selection(core: &CoreClient, world: &mut World, modal: &mut Modal) {
+    let (query, selected, selected_target) = match std::mem::replace(modal, Modal::None) {
+        Modal::TabOverview {
+            query,
+            selected,
+            selected_target,
+        } => (query, selected, selected_target),
+        other => {
+            *modal = other;
+            return;
+        }
+    };
+    let items = collect_overview_items(world, &query);
+    let cur_sel = resolve_overview_selection(&items, selected, &selected_target);
+    match items.get(cur_sel) {
+        Some(OverviewItem::NewTab { .. }) | None => {
+            let _ = world.create_new_tab(core);
+        }
+        Some(OverviewItem::Tab {
+            space_id, tab_id, ..
+        }) => {
+            if world.select_tab_by_id(space_id, tab_id) {
+                world.mark_active_seen(core);
+            }
+        }
+    }
+}
+
 fn paste_text_into_app(
     text: &str,
     core: &CoreClient,
@@ -3373,30 +3461,86 @@ fn paste_text_into_app(
             }
         }
     } else if let Modal::Prompt { input, .. } = modal {
-        input.push_str(text);
+        for ch in text.chars().filter(|c| !c.is_control()) {
+            input.push(ch);
+        }
     } else if let Modal::Fuzzy {
         query,
         selected,
         selected_tab_id,
     } = modal
     {
-        query.push_str(text);
-        *selected = 0;
-        let items = collect_fuzzy_items(world, query);
-        *selected_tab_id = items.first().map(|it| it.tab_id.clone());
+        let sanitized: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !sanitized.is_empty() {
+            query.push_str(&sanitized);
+            *selected = 0;
+            let items = collect_fuzzy_items(world, query);
+            *selected_tab_id = items.first().map(|it| it.tab_id.clone());
+        }
     } else if let Modal::TabOverview {
         query,
         selected,
         selected_target,
     } = modal
     {
-        let sanitized: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        let sanitized: String = text.chars().filter(|c| !c.is_control()).collect();
         if !sanitized.is_empty() {
             query.push_str(&sanitized);
             let items = collect_overview_items(world, query);
             (*selected, *selected_target) = overview_selection_after_query_change(&items, query);
         }
     }
+}
+
+fn handle_terminal_paste_event(
+    text: &str,
+    core: &CoreClient,
+    world: &mut World,
+    attached: Option<&AttachedTerminal>,
+    scrollback_offset: &mut usize,
+    modal: &mut Modal,
+) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    if let Modal::Prompt { input, .. } = modal {
+        let (head, has_newline) = match text.find(['\r', '\n']) {
+            Some(idx) => (&text[..idx], true),
+            None => (text, false),
+        };
+        for ch in head.chars().filter(|c| !c.is_control()) {
+            input.push(ch);
+        }
+        if has_newline {
+            return submit_prompt_modal(core, world, modal);
+        }
+        return false;
+    }
+    if text.chars().all(|c| c == '\r' || c == '\n') {
+        match modal {
+            Modal::TabOverview { .. } => {
+                confirm_tab_overview_selection(core, world, modal);
+                return false;
+            }
+            Modal::Fuzzy { .. } => {
+                confirm_fuzzy_selection(core, world, modal);
+                return false;
+            }
+            Modal::ConfirmCloseTab { tab_id, .. } => {
+                let target_id = tab_id.clone();
+                *modal = Modal::None;
+                let _ = world.close_tab_by_id(core, &target_id);
+                return true;
+            }
+            Modal::SpaceMenu => {
+                *modal = Modal::None;
+                return false;
+            }
+            Modal::None | Modal::Help | Modal::Reader { .. } | Modal::Prompt { .. } => {}
+        }
+    }
+    paste_text_into_app(text, core, world, attached, scrollback_offset, modal);
+    false
 }
 
 fn main() -> Result<()> {
@@ -6333,20 +6477,25 @@ fn run_app_loop(
                             );
                         }
                         Event::Paste(text) => {
-                            if !text.is_empty() {
+                            if !text.trim_matches(['\r', '\n']).is_empty() {
                                 clipboard_buffer = text.clone();
                             }
                             let was_modal = !matches!(modal, Modal::None);
                             let prev_scroll = scrollback_offset;
-                            paste_text_into_app(
+                            if handle_terminal_paste_event(
                                 &text,
                                 core,
                                 world,
                                 active_att,
                                 &mut scrollback_offset,
                                 &mut modal,
-                            );
-                            if was_modal || scrollback_offset != prev_scroll {
+                            ) {
+                                need_sync_terminals = true;
+                            }
+                            if was_modal
+                                || !matches!(modal, Modal::None)
+                                || scrollback_offset != prev_scroll
+                            {
                                 dirty = true;
                             }
                         }
@@ -6454,26 +6603,8 @@ fn run_app_loop(
                                             prefix_active = false;
                                             ctrl_active = false;
                                             alt_active = false;
-                                            if let Modal::Prompt { kind, input } =
-                                                std::mem::replace(&mut modal, Modal::None)
-                                            {
-                                                match kind {
-                                                    PromptKind::RenameTab { tab_id } => {
-                                                        let _ = world.rename_tab_by_id(
-                                                            core, &tab_id, &input,
-                                                        );
-                                                    }
-                                                    PromptKind::RenameSpace { space_id } => {
-                                                        let _ = world.rename_space_by_id(
-                                                            core, &space_id, &input,
-                                                        );
-                                                    }
-                                                    PromptKind::NewSpace => {
-                                                        let _ =
-                                                            world.create_new_space(core, &input);
-                                                        need_sync_terminals = true;
-                                                    }
-                                                }
+                                            if submit_prompt_modal(core, world, &mut modal) {
+                                                need_sync_terminals = true;
                                             }
                                             dirty = true;
                                         }
@@ -8312,7 +8443,11 @@ fn handle_key_event_full_with_timestamps(
             *prefix_active = false;
             let target_id = tab_id.clone();
             match kev.code {
-                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                KeyCode::Char('y' | 'Y') => {
+                    *modal = Modal::None;
+                    let _ = world.close_tab_by_id(core, &target_id);
+                }
+                _ if is_modal_enter_key(&kev) => {
                     *modal = Modal::None;
                     let _ = world.close_tab_by_id(core, &target_id);
                 }
@@ -8323,27 +8458,14 @@ fn handle_key_event_full_with_timestamps(
             }
             return Ok(KeyOutcome::UiChanged);
         }
-        Modal::Prompt { kind, input } => {
+        Modal::Prompt { input, .. } => {
             *prefix_active = false;
-            let k = kind.clone();
             match kev.code {
                 KeyCode::Esc => {
                     *modal = Modal::None;
                 }
-                KeyCode::Enter => {
-                    let text = input.clone();
-                    *modal = Modal::None;
-                    match k {
-                        PromptKind::RenameTab { tab_id } => {
-                            let _ = world.rename_tab_by_id(core, &tab_id, &text);
-                        }
-                        PromptKind::RenameSpace { space_id } => {
-                            let _ = world.rename_space_by_id(core, &space_id, &text);
-                        }
-                        PromptKind::NewSpace => {
-                            let _ = world.create_new_space(core, &text);
-                        }
-                    }
+                _ if is_modal_enter_key(&kev) => {
+                    submit_prompt_modal(core, world, modal);
                 }
                 KeyCode::Backspace => {
                     input.pop();
@@ -8351,7 +8473,8 @@ fn handle_key_event_full_with_timestamps(
                 KeyCode::Char(c)
                     if !kev
                         .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control() =>
                 {
                     input.push(c);
                 }
@@ -8392,15 +8515,8 @@ fn handle_key_event_full_with_timestamps(
                         *selected_tab_id = items.get(*selected).map(|it| it.tab_id.clone());
                     }
                 }
-                KeyCode::Enter => {
-                    if let Some(ref tid) = *selected_tab_id {
-                        if let Some(chosen) = items.iter().find(|it| &it.tab_id == tid) {
-                            if world.select_tab_by_id(&chosen.space_id, &chosen.tab_id) {
-                                world.mark_active_seen(core);
-                            }
-                        }
-                    }
-                    *modal = Modal::None;
+                _ if is_modal_enter_key(&kev) => {
+                    confirm_fuzzy_selection(core, world, modal);
                 }
                 KeyCode::Backspace => {
                     query.pop();
@@ -8411,7 +8527,8 @@ fn handle_key_event_full_with_timestamps(
                 KeyCode::Char(c)
                     if !kev
                         .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control() =>
                 {
                     query.push(c);
                     *selected = 0;
@@ -8537,7 +8654,10 @@ fn handle_key_event_full_with_timestamps(
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
             match kev.code {
-                KeyCode::Esc | KeyCode::Enter => {
+                KeyCode::Esc => {
+                    *modal = Modal::None;
+                }
+                _ if is_modal_enter_key(&kev) => {
                     *modal = Modal::None;
                 }
                 KeyCode::Char('q' | 'b') if no_ctrl_alt => {
@@ -8648,25 +8768,8 @@ fn handle_key_event_full_with_timestamps(
                     (*selected, *selected_target) =
                         overview_selection_for_index(&items, items.len().saturating_sub(1));
                 }
-                KeyCode::Enter => {
-                    let items = collect_overview_items(world, query);
-                    let cur_sel = resolve_overview_selection(&items, *selected, selected_target);
-                    match items.get(cur_sel) {
-                        Some(OverviewItem::NewTab { .. }) | None => {
-                            *modal = Modal::None;
-                            let _ = world.create_new_tab(core);
-                        }
-                        Some(OverviewItem::Tab {
-                            space_id, tab_id, ..
-                        }) => {
-                            let sid = space_id.clone();
-                            let tid = tab_id.clone();
-                            *modal = Modal::None;
-                            if world.select_tab_by_id(&sid, &tid) {
-                                world.mark_active_seen(core);
-                            }
-                        }
-                    }
+                _ if is_modal_enter_key(&kev) => {
+                    confirm_tab_overview_selection(core, world, modal);
                 }
                 KeyCode::Backspace => {
                     query.pop();
@@ -8679,7 +8782,7 @@ fn handle_key_event_full_with_timestamps(
                     *selected = 0;
                     *selected_target = OverviewSelection::NewTab;
                 }
-                KeyCode::Char(c) if no_ctrl_alt => {
+                KeyCode::Char(c) if no_ctrl_alt && !c.is_control() => {
                     query.push(c);
                     let items = collect_overview_items(world, query);
                     (*selected, *selected_target) =
@@ -8852,7 +8955,10 @@ fn handle_key_event_full_with_timestamps(
     }
     if *scrollback_offset > 0 {
         match kev.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                *scrollback_offset = 0;
+            }
+            _ if is_modal_enter_key(&kev) => {
                 *scrollback_offset = 0;
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -15651,5 +15757,370 @@ mod tests {
             0
         );
         assert_eq!(bg.take_pending_osc52().as_deref(), Some(focused_path));
+    }
+
+    #[test]
+    fn prompt_new_space_supports_standard_enter_lf_ctrl_j_and_ime_paste_newlines() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let next_term = Arc::new(AtomicU64::new(10));
+        let next_ver = Arc::new(AtomicU64::new(2));
+        let next_term_cb = Arc::clone(&next_term);
+        let next_ver_cb = Arc::clone(&next_ver);
+        let core = CoreClient::with_mock_rpc(move |method, params| match method {
+            "terminal.list" => Ok(serde_json::json!({
+                "terminals": [
+                    { "address": "t1", "state": "live", "cwd": "/work/base" }
+                ]
+            })),
+            "terminal.run" => {
+                let id = next_term_cb.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({
+                    "address": format!("t{id}"),
+                    "state": "live",
+                    "cwd": params.get("cwd").and_then(serde_json::Value::as_str).unwrap_or("/work/base")
+                }))
+            }
+            "doc.set" => {
+                let v = next_ver_cb.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({ "version": v }))
+            }
+            other => anyhow::bail!("unexpected rpc: {other}"),
+        });
+
+        let make_world = || {
+            let mut w = World {
+                doc_version: 1,
+                active_space_idx: 0,
+                ..Default::default()
+            };
+            w.terminals.insert(
+                "t1".to_string(),
+                crate::model::TerminalInfo {
+                    address: "t1".to_string(),
+                    state: "live".to_string(),
+                    cwd: "/work/base".to_string(),
+                    ..Default::default()
+                },
+            );
+            w.doc.spaces.push(crate::model::SharedSpace {
+                id: "sp1".to_string(),
+                name: "base".to_string(),
+                folder: "/work/base".to_string(),
+                tabs: vec![crate::model::make_single_terminal_tab("tb1", "", "t1")],
+                rest: serde_json::Map::new(),
+            });
+            w.active_tab_by_space.insert("sp1".into(), "tb1".into());
+            w
+        };
+
+        let term_rect = Rect::new(0, 1, 80, 22);
+        let submit_keys = [
+            ("enter", KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            (
+                "ctrl-j-lf",
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            ),
+            (
+                "ctrl-m-cr",
+                KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL),
+            ),
+            (
+                "raw-lf",
+                KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::NONE),
+            ),
+        ];
+
+        for (label, kev) in submit_keys {
+            let mut world = make_world();
+            let mut sidebar_open = false;
+            let mut prefix_active = false;
+            let mut ctrl_active = false;
+            let mut alt_active = false;
+            let mut scrollback_offset = 0;
+            let mut modal = Modal::Prompt {
+                kind: PromptKind::NewSpace,
+                input: label.to_string(),
+            };
+            handle_key_event(
+                kev,
+                &core,
+                &mut world,
+                None,
+                "ctrl+b",
+                &mut sidebar_open,
+                &mut prefix_active,
+                &mut ctrl_active,
+                &mut alt_active,
+                &mut scrollback_offset,
+                &mut modal,
+                term_rect,
+            )
+            .unwrap();
+            assert_eq!(modal, Modal::None, "{label} should close prompt");
+            assert_eq!(world.doc.spaces.len(), 2, "{label} should create new space");
+            assert_eq!(world.active_space().unwrap().name, label);
+        }
+
+        // Single-packet IME bracketed paste `"work\n"` submits NewSpace directly.
+        let mut world_paste_single = make_world();
+        let mut scrollback_offset = 0;
+        let mut modal = Modal::Prompt {
+            kind: PromptKind::NewSpace,
+            input: String::new(),
+        };
+        assert!(handle_terminal_paste_event(
+            "work\n",
+            &core,
+            &mut world_paste_single,
+            None,
+            &mut scrollback_offset,
+            &mut modal,
+        ));
+        assert_eq!(modal, Modal::None);
+        assert_eq!(world_paste_single.doc.spaces.len(), 2);
+        assert_eq!(world_paste_single.active_space().unwrap().name, "work");
+
+        // Two-packet IME commit `"中文名"` followed by `"\n"` submits cleanly.
+        let mut world_paste_split = make_world();
+        let mut modal = Modal::Prompt {
+            kind: PromptKind::NewSpace,
+            input: String::new(),
+        };
+        assert!(!handle_terminal_paste_event(
+            "中文名",
+            &core,
+            &mut world_paste_split,
+            None,
+            &mut scrollback_offset,
+            &mut modal,
+        ));
+        assert_eq!(
+            modal,
+            Modal::Prompt {
+                kind: PromptKind::NewSpace,
+                input: "中文名".to_string(),
+            }
+        );
+        assert!(handle_terminal_paste_event(
+            "\n",
+            &core,
+            &mut world_paste_split,
+            None,
+            &mut scrollback_offset,
+            &mut modal,
+        ));
+        assert_eq!(modal, Modal::None);
+        assert_eq!(world_paste_split.doc.spaces.len(), 2);
+        assert_eq!(world_paste_split.active_space().unwrap().name, "中文名");
+
+        // Explicit clipboard paste (`paste_text_into_app`) strips newlines without auto-submitting.
+        let world_clip = make_world();
+        let mut modal = Modal::Prompt {
+            kind: PromptKind::NewSpace,
+            input: String::new(),
+        };
+        paste_text_into_app(
+            "work\n",
+            &core,
+            &world_clip,
+            None,
+            &mut scrollback_offset,
+            &mut modal,
+        );
+        assert_eq!(
+            modal,
+            Modal::Prompt {
+                kind: PromptKind::NewSpace,
+                input: "work".to_string(),
+            }
+        );
+
+        // Plain `'j'` in `SpaceMenu` still navigates spaces while `Ctrl+J` confirms/closes.
+        let mut world_menu = make_world();
+        world_menu.doc.spaces.push(crate::model::SharedSpace {
+            id: "sp2".to_string(),
+            name: "second".to_string(),
+            folder: "/work/base".to_string(),
+            tabs: vec![crate::model::make_single_terminal_tab("tb2", "", "t1")],
+            rest: serde_json::Map::new(),
+        });
+        let mut sidebar_open = false;
+        let mut prefix_active = false;
+        let mut ctrl_active = false;
+        let mut alt_active = false;
+        let mut modal = Modal::SpaceMenu;
+        handle_key_event(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            &core,
+            &mut world_menu,
+            None,
+            "ctrl+b",
+            &mut sidebar_open,
+            &mut prefix_active,
+            &mut ctrl_active,
+            &mut alt_active,
+            &mut scrollback_offset,
+            &mut modal,
+            term_rect,
+        )
+        .unwrap();
+        assert_eq!(modal, Modal::SpaceMenu);
+        assert_eq!(world_menu.active_space_idx, 1);
+
+        handle_key_event(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            &core,
+            &mut world_menu,
+            None,
+            "ctrl+b",
+            &mut sidebar_open,
+            &mut prefix_active,
+            &mut ctrl_active,
+            &mut alt_active,
+            &mut scrollback_offset,
+            &mut modal,
+            term_rect,
+        )
+        .unwrap();
+        assert_eq!(modal, Modal::None);
+        assert_eq!(world_menu.active_space_idx, 1);
+    }
+
+    #[test]
+    fn tab_overview_enter_variants_create_tab_in_active_space() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let next_term = Arc::new(AtomicU64::new(30));
+        let next_ver = Arc::new(AtomicU64::new(2));
+        let next_term_cb = Arc::clone(&next_term);
+        let next_ver_cb = Arc::clone(&next_ver);
+        let core = CoreClient::with_mock_rpc(move |method, params| match method {
+            "terminal.list" => Ok(serde_json::json!({
+                "terminals": [
+                    { "address": "t1", "state": "live", "cwd": "/work/shared" },
+                    { "address": "t2", "state": "live", "cwd": "/work/shared" }
+                ]
+            })),
+            "terminal.run" => {
+                let id = next_term_cb.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({
+                    "address": format!("t{id}"),
+                    "state": "live",
+                    "cwd": params.get("cwd").and_then(serde_json::Value::as_str).unwrap_or("/work/shared")
+                }))
+            }
+            "doc.set" => {
+                let v = next_ver_cb.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({ "version": v }))
+            }
+            other => anyhow::bail!("unexpected rpc: {other}"),
+        });
+
+        let make_two_space_world = || {
+            let mut w = World {
+                doc_version: 1,
+                active_space_idx: 1,
+                ..Default::default()
+            };
+            for addr in ["t1", "t2"] {
+                w.terminals.insert(
+                    addr.to_string(),
+                    crate::model::TerminalInfo {
+                        address: addr.to_string(),
+                        state: "live".to_string(),
+                        cwd: "/work/shared".to_string(),
+                        ..Default::default()
+                    },
+                );
+            }
+            w.doc.spaces = vec![
+                crate::model::SharedSpace {
+                    id: "sp1".to_string(),
+                    name: "first".to_string(),
+                    folder: "/work/shared".to_string(),
+                    tabs: vec![crate::model::make_single_terminal_tab("tb1", "", "t1")],
+                    rest: serde_json::Map::new(),
+                },
+                crate::model::SharedSpace {
+                    id: "sp2".to_string(),
+                    name: "second".to_string(),
+                    folder: "/work/shared".to_string(),
+                    tabs: vec![crate::model::make_single_terminal_tab("tb2", "", "t2")],
+                    rest: serde_json::Map::new(),
+                },
+            ];
+            w.active_tab_by_space.insert("sp1".into(), "tb1".into());
+            w.active_tab_by_space.insert("sp2".into(), "tb2".into());
+            w
+        };
+
+        let term_rect = Rect::new(0, 1, 80, 22);
+        for kev in [
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ] {
+            let mut world = make_two_space_world();
+            let mut sidebar_open = false;
+            let mut prefix_active = false;
+            let mut ctrl_active = false;
+            let mut alt_active = false;
+            let mut scrollback_offset = 0;
+            let mut modal = Modal::default_tab_overview();
+
+            handle_key_event(
+                kev,
+                &core,
+                &mut world,
+                None,
+                "ctrl+b",
+                &mut sidebar_open,
+                &mut prefix_active,
+                &mut ctrl_active,
+                &mut alt_active,
+                &mut scrollback_offset,
+                &mut modal,
+                term_rect,
+            )
+            .unwrap();
+            assert_eq!(modal, Modal::None);
+            assert_eq!(world.active_space().unwrap().id, "sp2");
+            assert_eq!(world.doc.spaces[0].tabs.len(), 1);
+            assert_eq!(world.doc.spaces[1].tabs.len(), 2);
+        }
+
+        // Pure newline bracketed paste in `TabOverview` confirms `+ New Tab` in `sp2`,
+        // while text+newline filter paste `"o\n"` continues to filter without closing.
+        let mut world_paste = make_two_space_world();
+        let mut scrollback_offset = 0;
+        let mut modal = Modal::default_tab_overview();
+        handle_terminal_paste_event(
+            "\n",
+            &core,
+            &mut world_paste,
+            None,
+            &mut scrollback_offset,
+            &mut modal,
+        );
+        assert_eq!(modal, Modal::None);
+        assert_eq!(world_paste.active_space().unwrap().id, "sp2");
+        assert_eq!(world_paste.doc.spaces[0].tabs.len(), 1);
+        assert_eq!(world_paste.doc.spaces[1].tabs.len(), 2);
+
+        let mut modal_filter = Modal::default_tab_overview();
+        handle_terminal_paste_event(
+            "o\n",
+            &core,
+            &mut world_paste,
+            None,
+            &mut scrollback_offset,
+            &mut modal_filter,
+        );
+        assert!(matches!(
+            modal_filter,
+            Modal::TabOverview { ref query, .. } if query == "o"
+        ));
     }
 }
