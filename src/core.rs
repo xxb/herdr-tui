@@ -36,6 +36,8 @@ pub enum CoreMessage {
 
 type PendingRpcMap = HashMap<u64, (String, Sender<Value>)>;
 type PendingAsyncReadMap = HashMap<u64, (String, Instant)>;
+#[cfg(test)]
+type MockRpcHandler = Arc<dyn Fn(&str, &Value) -> Result<Value> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalReadResult {
@@ -127,6 +129,8 @@ pub struct CoreClient {
     last_pty_input: Mutex<Option<LastPtyInput>>,
     #[cfg(test)]
     skip_rpc_for_tests: bool,
+    #[cfg(test)]
+    mock_rpc: Option<MockRpcHandler>,
 }
 
 fn format_rpc_error(err: &Value) -> String {
@@ -350,6 +354,8 @@ impl CoreClient {
             last_pty_input: Mutex::new(None),
             #[cfg(test)]
             skip_rpc_for_tests: false,
+            #[cfg(test)]
+            mock_rpc: None,
         })
     }
 
@@ -366,6 +372,15 @@ impl CoreClient {
     /// Allocates a normal request `id` so `herdr-core` processes standard RPC methods,
     /// while the reader thread silently drops the unawaited response.
     pub fn call_async(&self, method: &str, params: Value) {
+        #[cfg(test)]
+        if let Some(ref handler) = self.mock_rpc {
+            let _ = handler(method, &params);
+            return;
+        }
+        #[cfg(test)]
+        if self.skip_rpc_for_tests {
+            return;
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = json!({
             "jsonrpc": "2.0",
@@ -383,6 +398,14 @@ impl CoreClient {
     }
 
     pub fn call_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        #[cfg(test)]
+        if let Some(ref handler) = self.mock_rpc {
+            return handler(method, &params);
+        }
+        #[cfg(test)]
+        if self.skip_rpc_for_tests {
+            bail!("skip_rpc_for_tests");
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         self.pending
@@ -617,7 +640,18 @@ impl CoreClient {
             events_channel: Arc::new(Mutex::new(None)),
             last_pty_input: Mutex::new(None),
             skip_rpc_for_tests: true,
+            mock_rpc: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mock_rpc<F>(handler: F) -> TestCoreClient
+    where
+        F: Fn(&str, &Value) -> Result<Value> + Send + Sync + 'static,
+    {
+        let mut client = Self::dummy_for_tests();
+        client.0.mock_rpc = Some(Arc::new(handler));
+        client
     }
 }
 
