@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.26.0](https://github.com/xxb/herdr-tui/compare/v0.25.2...v0.26.0) (2026-12-16)
+
+
+### Features
+
+* **ui:** remove persistent top-bar help button and bind ^b h ([#165](https://github.com/xxb/herdr-tui/issues/165)) ([7b75bc1](https://github.com/xxb/herdr-tui/commit/7b75bc1fdf93a758874956d05d283ef7e9f68b1a))
+
 ## [0.25.2](https://github.com/xxb/herdr-tui/compare/v0.25.1...v0.25.2) (2026-12-14)
 
 
