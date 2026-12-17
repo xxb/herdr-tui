@@ -684,18 +684,32 @@ fn find_process_chain_end(
     protect_cursor: bool,
     cur_row: u16,
 ) -> usize {
+    const MAX_BRIDGE_BLANKS: usize = 2;
     let total_rows = grid.rows.len();
     let mut end = start;
     while end + 1 < total_rows {
         if proc_class[end + 1] != ProcessRowClass::None {
             end += 1;
-        } else if grid.rows[end + 1].is_safe_blank
-            && !(protect_cursor && grid.rows[end + 1].live_scr_row == Some(cur_row))
-            && end + 2 < total_rows
-            && proc_class[end + 2] != ProcessRowClass::None
+            continue;
+        }
+        // Bridge up to MAX_BRIDGE_BLANKS consecutive safe blank separator rows strictly
+        // between process rows (e.g. multi-paragraph thinking followed by tool calls).
+        let mut blanks = 0usize;
+        while blanks < MAX_BRIDGE_BLANKS {
+            let idx = end + 1 + blanks;
+            if idx >= total_rows
+                || !grid.rows[idx].is_safe_blank
+                || (protect_cursor && grid.rows[idx].live_scr_row == Some(cur_row))
+            {
+                break;
+            }
+            blanks += 1;
+        }
+        if blanks > 0
+            && end + 1 + blanks < total_rows
+            && proc_class[end + 1 + blanks] != ProcessRowClass::None
         {
-            // Bridge at most one safe blank separator row strictly between process rows.
-            end += 2;
+            end += 1 + blanks;
         } else {
             break;
         }
@@ -978,7 +992,8 @@ pub fn build_compact_vt_view_with_cache(
             count_compacted_rows(&grid, &proc_class, bottom_rel_idx, protect_cursor, cur_row);
         let anchor = bottom_vis_idx.unwrap_or_else(|| total_vis.saturating_sub(1));
         let win_start = (anchor + 1).saturating_sub(eff_rows_usize);
-        let top_may_continue = win_start == 0 || (win_start == 1 && grid.rows[0].is_safe_blank);
+        let top_may_continue = win_start == 0
+            || (win_start <= 2 && grid.rows[..win_start].iter().all(|r| r.is_safe_blank));
         if anchor + 1 >= eff_rows_usize && !top_may_continue {
             break;
         }
@@ -2435,5 +2450,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(collect(&cached_v8), collect(&uncached_v8));
+    }
+
+    #[test]
+    fn collapses_italic_muted_thinking_prose_and_compact_check_tools_across_double_blanks() {
+        let mut parser = vt100::Parser::new(nz(16), nz(80), 0);
+        parser.process(
+            concat!(
+                "User question\r\n",
+                "\x1b[2;3mFirst thinking paragraph inspecting renderer.\x1b[0m\r\n",
+                "\x1b[2;3mSecond line of thinking without indent.\x1b[0m\r\n",
+                "\r\n",
+                "\r\n",
+                "\x1b[2;3mNext thinking paragraph after double blank.\x1b[0m\r\n",
+                "\r\n",
+                "✓ Read ~/codes/ShellDeck/AGENTS.md\r\n",
+                "✗ Ran $ cargo test\r\n",
+                "\r\n",
+                "\x1b[3mNormal italic emphasis in reply.\x1b[0m\r\n",
+                "\x1b[2;3m// dim italic code comment stays visible\x1b[0m\r\n",
+            )
+            .as_bytes(),
+        );
+        let view = build_compact_vt_view(
+            parser.screen_mut(),
+            0,
+            16,
+            80,
+            0,
+            false,
+            false,
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        let texts: Vec<String> = (0..view.rows.len()).map(|i| row_text(&view, i)).collect();
+        assert_eq!(texts[0], "User question");
+        // All 3 italic+muted thinking rows + 2 check/cross tool rows collapse into 1 row [+4]
+        assert_eq!(texts[1], "✗ Ran $ cargo test [+4]");
+        // Non-muted italic emphasis and dim-italic code comments must NOT collapse
+        assert_eq!(texts[2], "Normal italic emphasis in reply.");
+        assert_eq!(texts[3], "// dim italic code comment stays visible");
     }
 }
