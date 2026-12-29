@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.0](https://github.com/xxb/herdr-tui/compare/v0.26.1...v0.27.0) (2026-12-29)
+
+
+### Features
+
+* **ui:** prefer agent session titles for tab display ([#173](https://github.com/xxb/herdr-tui/issues/173)) ([f765437](https://github.com/xxb/herdr-tui/commit/f76543703e7bfc5d5a6b08a693c4d0da1d6c97d5))
+
 ## [0.26.1](https://github.com/xxb/herdr-tui/compare/v0.26.0...v0.26.1) (2026-12-16)
 
 
