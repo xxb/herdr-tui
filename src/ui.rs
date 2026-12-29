@@ -4531,6 +4531,12 @@ struct ScannedEinkRow {
     cells: Vec<ScannedEinkCell>,
     leading_spaces: u16,
     all_non_space_muted: bool,
+    non_space_cells: u16,
+    italic_cells: u16,
+    muted_cells: u16,
+    bold_cells: u16,
+    inverse_cells: u16,
+    custom_bg_cells: u16,
 }
 
 impl ScannedEinkRow {
@@ -4541,6 +4547,12 @@ impl ScannedEinkRow {
             cells: Vec::with_capacity(cap),
             leading_spaces: 0,
             all_non_space_muted: true,
+            non_space_cells: 0,
+            italic_cells: 0,
+            muted_cells: 0,
+            bold_cells: 0,
+            inverse_cells: 0,
+            custom_bg_cells: 0,
         }
     }
 
@@ -4566,6 +4578,12 @@ impl ScannedEinkRow {
             })
             .unwrap_or(first_col);
         let mut all_non_space_muted = true;
+        let mut non_space_cells = 0u16;
+        let mut italic_cells = 0u16;
+        let mut muted_cells = 0u16;
+        let mut bold_cells = 0u16;
+        let mut inverse_cells = 0u16;
+        let mut custom_bg_cells = 0u16;
         for c in first_col..=last_col {
             let Some(cell) = grid.cell(r, c) else {
                 continue;
@@ -4583,8 +4601,25 @@ impl ScannedEinkRow {
             let byte_start = self.text.len();
             self.text.push_str(sym);
             let is_muted = !is_space && is_eink_muted_cell(&cell);
-            if !is_space && !is_muted {
-                all_non_space_muted = false;
+            if !is_space {
+                non_space_cells = non_space_cells.saturating_add(1);
+                if cell.italic() {
+                    italic_cells = italic_cells.saturating_add(1);
+                }
+                if is_muted {
+                    muted_cells = muted_cells.saturating_add(1);
+                } else {
+                    all_non_space_muted = false;
+                }
+                if cell.bold() {
+                    bold_cells = bold_cells.saturating_add(1);
+                }
+                if cell.inverse() {
+                    inverse_cells = inverse_cells.saturating_add(1);
+                }
+                if !matches!(cell.bgcolor(), vt100::Color::Default) {
+                    custom_bg_cells = custom_bg_cells.saturating_add(1);
+                }
             }
             self.cells.push(ScannedEinkCell {
                 col: c,
@@ -4598,7 +4633,38 @@ impl ScannedEinkRow {
         }
         self.leading_spaces = first_col;
         self.all_non_space_muted = all_non_space_muted;
+        self.non_space_cells = non_space_cells;
+        self.italic_cells = italic_cells;
+        self.muted_cells = muted_cells;
+        self.bold_cells = bold_cells;
+        self.inverse_cells = inverse_cells;
+        self.custom_bg_cells = custom_bg_cells;
         true
+    }
+
+    fn is_styled_thinking_prose(&self, content_trimmed: &str) -> bool {
+        if self.non_space_cells < 2
+            || self.bold_cells > 0
+            || self.inverse_cells > 0
+            || usize::from(self.custom_bg_cells) * 10 >= usize::from(self.non_space_cells) * 3
+        {
+            return false;
+        }
+        if content_trimmed.starts_with("//")
+            || content_trimmed.starts_with("/*")
+            || content_trimmed.starts_with("*/")
+            || content_trimmed.starts_with("-- ")
+            || content_trimmed.starts_with("❯")
+            || content_trimmed.starts_with("›")
+            || content_trimmed.starts_with("$ ")
+            || content_trimmed.starts_with("# ")
+            || content_trimmed.starts_with("> ")
+        {
+            return false;
+        }
+        // >= 75% italic and >= 75% muted (integer math avoids FP rounding)
+        usize::from(self.italic_cells) * 4 >= usize::from(self.non_space_cells) * 3
+            && usize::from(self.muted_cells) * 4 >= usize::from(self.non_space_cells) * 3
     }
 }
 
@@ -4771,11 +4837,12 @@ fn classify_status_lead_process_row(
     trimmed: &str,
     trimmed_byte_start: usize,
 ) -> ProcessRowClass {
-    const PROCESS_MARKERS: &[&str] = &["○ ", "● ", "◈ ", "▸ ", "⎿", "↳"];
+    const PROCESS_MARKERS: &[&str] = &["○ ", "● ", "◈ ", "▸ ", "✓ ", "✗ ", "⎿", "↳"];
     const PROCESS_VERBS: &[&str] = &[
         "Used ",
         "Scheduling ",
         "Scheduled ",
+        "Read ",
         "Reading ",
         "Searching ",
         "Searched ",
@@ -4786,6 +4853,8 @@ fn classify_status_lead_process_row(
         "Updated ",
         "Writing ",
         "Wrote ",
+        "Listed ",
+        "Listing ",
         "Calling ",
         "Invoking ",
         "Launching ",
@@ -4943,6 +5012,9 @@ fn classify_eink_process_row<G: VtGridLike>(
         };
     }
     if prev_is_process && scratch.leading_spaces >= 2 && scratch.all_non_space_muted {
+        return ProcessRowClass::SubDetail;
+    }
+    if scratch.is_styled_thinking_prose(content_trimmed) {
         return ProcessRowClass::SubDetail;
     }
     ProcessRowClass::None
