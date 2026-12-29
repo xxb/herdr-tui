@@ -1410,6 +1410,51 @@ impl World {
         let Some(info) = self.terminals.get(addr) else {
             return (tab_idx + 1).to_string();
         };
+        // An explicit terminal name (set via a `renamed` event) still wins,
+        // ahead of the agent session title below, as it did before.
+        if let Some(name) = info.name.as_deref().filter(|n| !n.is_empty()) {
+            return name.to_string();
+        }
+        // Agent session titles beat the directory short name and the program-name
+        // fallback, via `status.title` (OSC 7501) only. The terminal's raw OSC
+        // `title` is deliberately not used: it often just echoes the binary name
+        // (`agy`) or a path, which is exactly the label this change avoids.
+        // Non-agent shells keep the old behaviour even when they carry an OSC title.
+        if info.is_agent() {
+            if let Some(status_title) = info
+                .status_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                // Two tabs reporting the same session title (templates, resumed
+                // sessions) would be indistinguishable, so fall through to the
+                // directory / short-label logic below instead. Only siblings that
+                // would actually render the title count: skip manually named tabs
+                // and explicitly named terminals (they show their name instead),
+                // and require the sibling to be an agent.
+                let duplicate = space.tabs.iter().enumerate().any(|(other_idx, other_tab)| {
+                    other_idx != tab_idx
+                        && other_tab.name.is_empty()
+                        && self
+                            .active_terminal_for_tab_ref(other_tab)
+                            .and_then(|other_addr| self.terminals.get(other_addr))
+                            .is_some_and(|other| {
+                                other.is_agent()
+                                    && other.name.as_deref().is_none_or(str::is_empty)
+                                    && other
+                                        .status_title
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        == Some(status_title)
+                            })
+                });
+                if !duplicate {
+                    return status_title.to_string();
+                }
+            }
+        }
         let space_ref = self.space_reference_cwd(space);
         if let Some(tab_cwd) = self.tab_smart_dir_path(tab, space_ref) {
             let base = dir_short_label(tab_cwd, home_dir);
@@ -2754,6 +2799,263 @@ mod tests {
         assert_eq!(
             world.tab_display_name_with_home(&implicit_space, 1, home),
             "beta"
+        );
+    }
+
+    #[test]
+    fn smart_tab_display_name_prefers_agent_session_titles() {
+        let mut world = World::default();
+        let t1 = TerminalInfo {
+            address: "t1".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some("/work/other-repo".to_string()),
+            fg_name: Some("agy".to_string()),
+            status_word: Some("working".to_string()),
+            status_app: Some("antigravity".to_string()),
+            status_title: Some("Fix the flaky test".to_string()),
+            ..TerminalInfo::default()
+        };
+        let t2 = TerminalInfo {
+            address: "t2".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_name: Some("agy".to_string()),
+            status_app: Some("antigravity".to_string()),
+            status_title: Some("Session Two".to_string()),
+            ..TerminalInfo::default()
+        };
+        let t3 = TerminalInfo {
+            address: "t3".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some("/work/backend".to_string()),
+            fg_name: Some("codex".to_string()),
+            // Raw OSC window title echoing the binary name: must not be shown.
+            title: "codex".to_string(),
+            ..TerminalInfo::default()
+        };
+        let t4 = TerminalInfo {
+            address: "t4".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some("/work/docs".to_string()),
+            fg_name: Some("zsh".to_string()),
+            title: "docs - zsh".to_string(),
+            ..TerminalInfo::default()
+        };
+        let t5 = TerminalInfo {
+            address: "t5".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some("/work/alpha".to_string()),
+            fg_name: Some("agy".to_string()),
+            status_app: Some("antigravity".to_string()),
+            ..TerminalInfo::default()
+        };
+        let t6 = TerminalInfo {
+            address: "t6".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_name: Some("agy".to_string()),
+            status_title: Some("Should not show".to_string()),
+            ..TerminalInfo::default()
+        };
+        let t7 = TerminalInfo {
+            address: "t7".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some("/work/beta".to_string()),
+            fg_name: Some("agy".to_string()),
+            status_title: Some("   ".to_string()),
+            // Raw OSC window title echoing the binary name: must not be shown.
+            title: "agy".to_string(),
+            ..TerminalInfo::default()
+        };
+        let t8 = TerminalInfo {
+            address: "t8".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some("/work/gamma".to_string()),
+            fg_name: Some("agy".to_string()),
+            status_app: Some("antigravity".to_string()),
+            status_title: Some("Named session".to_string()),
+            name: Some("build".to_string()),
+            ..TerminalInfo::default()
+        };
+        let t9 = TerminalInfo {
+            address: "t9".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some("/work/dup-a".to_string()),
+            fg_name: Some("agy".to_string()),
+            status_app: Some("antigravity".to_string()),
+            status_title: Some("Session One".to_string()),
+            ..TerminalInfo::default()
+        };
+        let t10 = TerminalInfo {
+            address: "t10".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some("/work/dup-b".to_string()),
+            fg_name: Some("agy".to_string()),
+            status_app: Some("antigravity".to_string()),
+            status_title: Some("Session One".to_string()),
+            ..TerminalInfo::default()
+        };
+        let t11 = TerminalInfo {
+            address: "t11".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_name: Some("agy".to_string()),
+            status_app: Some("antigravity".to_string()),
+            status_title: Some("Session One".to_string()),
+            ..TerminalInfo::default()
+        };
+
+        for info in [&t1, &t2, &t3, &t4, &t5, &t6, &t7, &t8, &t9, &t10, &t11] {
+            world.terminals.insert(info.address.clone(), info.clone());
+        }
+
+        let space = SharedSpace {
+            id: "s1".into(),
+            name: String::new(),
+            folder: "/work/demo-app".into(),
+            tabs: vec![
+                make_single_terminal_tab("tab1", "", "t1"),
+                make_single_terminal_tab("tab2", "", "t2"),
+                make_single_terminal_tab("tab3", "", "t3"),
+                make_single_terminal_tab("tab4", "", "t4"),
+                make_single_terminal_tab("tab5", "", "t5"),
+                make_single_terminal_tab("tab6", "my-tab", "t6"),
+                make_single_terminal_tab("tab7", "", "t7"),
+                make_single_terminal_tab("tab8", "", "t8"),
+                make_single_terminal_tab("tab9", "", "t9"),
+                make_single_terminal_tab("tab10", "", "t10"),
+            ],
+            ..SharedSpace::default()
+        };
+        let home = Some("/home/demo");
+
+        // `status.title` beats a different directory's short name
+        assert_eq!(
+            world.tab_display_name_with_home(&space, 0, home),
+            "Fix the flaky test"
+        );
+        // `status.title` beats the Space-folder program name
+        assert_eq!(
+            world.tab_display_name_with_home(&space, 1, home),
+            "Session Two"
+        );
+        // Agent without `status.title` ignores a program-name OSC `title`
+        assert_eq!(world.tab_display_name_with_home(&space, 2, home), "backend");
+        // Plain shell keeps the directory short name, not its OSC title
+        assert_eq!(world.tab_display_name_with_home(&space, 3, home), "docs");
+        // Agent without any session title keeps the old directory behaviour
+        assert_eq!(world.tab_display_name_with_home(&space, 4, home), "alpha");
+        // Manual tab rename always wins
+        assert_eq!(world.tab_display_name_with_home(&space, 5, home), "my-tab");
+        // Whitespace-only `status.title` falls through; OSC `title` still ignored
+        assert_eq!(world.tab_display_name_with_home(&space, 6, home), "beta");
+        // Explicit terminal name beats the session title
+        assert_eq!(world.tab_display_name_with_home(&space, 7, home), "build");
+        // Duplicate session titles in one Space fall back to directory names
+        assert_eq!(world.tab_display_name_with_home(&space, 8, home), "dup-a");
+        assert_eq!(world.tab_display_name_with_home(&space, 9, home), "dup-b");
+
+        // The same session title in a different Space is not a duplicate
+        let other_space = SharedSpace {
+            id: "s2".into(),
+            name: String::new(),
+            folder: "/work/demo-app".into(),
+            tabs: vec![make_single_terminal_tab("tab11", "", "t11")],
+            ..SharedSpace::default()
+        };
+        assert_eq!(
+            world.tab_display_name_with_home(&other_space, 0, home),
+            "Session One"
+        );
+
+        // Clearing the status title falls back to the directory short name
+        world.terminals.get_mut("t1").unwrap().status_title = None;
+        assert_eq!(
+            world.tab_display_name_with_home(&space, 0, home),
+            "other-repo"
+        );
+    }
+
+    #[test]
+    fn smart_tab_display_name_duplicate_check_ignores_siblings_that_do_not_render_the_title() {
+        let mut world = World::default();
+        let make_agent = |addr: &str, fg_cwd: &str| TerminalInfo {
+            address: addr.to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some(fg_cwd.to_string()),
+            fg_name: Some("agy".to_string()),
+            status_app: Some("antigravity".to_string()),
+            status_title: Some("Shared Title".to_string()),
+            ..TerminalInfo::default()
+        };
+
+        // The only tab that would actually render "Shared Title"
+        world
+            .terminals
+            .insert("t1".into(), make_agent("t1", "/work/uniq-a"));
+        // Same title, but the tab is manually renamed, so it never shows the title
+        world
+            .terminals
+            .insert("t2".into(), make_agent("t2", "/work/uniq-b"));
+        // Same title, but the terminal has an explicit name, so it never shows the title
+        let mut t3 = make_agent("t3", "/work/uniq-c");
+        t3.name = Some("named".to_string());
+        world.terminals.insert("t3".into(), t3);
+        // Stale `status_title` on a plain shell: not an agent, never renders a title
+        let t4 = TerminalInfo {
+            address: "t4".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some("/work/uniq-d".to_string()),
+            fg_name: Some("zsh".to_string()),
+            status_title: Some("Shared Title".to_string()),
+            ..TerminalInfo::default()
+        };
+        world.terminals.insert("t4".into(), t4);
+        // A genuine duplicate pair in another Space: both agent, both unnamed
+        world
+            .terminals
+            .insert("t5".into(), make_agent("t5", "/work/dup-c"));
+        world
+            .terminals
+            .insert("t6".into(), make_agent("t6", "/work/dup-d"));
+
+        let space = SharedSpace {
+            id: "s1".into(),
+            name: String::new(),
+            folder: "/work/demo-app".into(),
+            tabs: vec![
+                make_single_terminal_tab("tab1", "", "t1"),
+                make_single_terminal_tab("tab2", "manual", "t2"),
+                make_single_terminal_tab("tab3", "", "t3"),
+                make_single_terminal_tab("tab4", "", "t4"),
+            ],
+            ..SharedSpace::default()
+        };
+        let home = Some("/home/demo");
+
+        // None of the siblings renders the title, so this tab keeps it
+        assert_eq!(
+            world.tab_display_name_with_home(&space, 0, home),
+            "Shared Title"
+        );
+        assert_eq!(world.tab_display_name_with_home(&space, 1, home), "manual");
+        assert_eq!(world.tab_display_name_with_home(&space, 2, home), "named");
+        assert_eq!(world.tab_display_name_with_home(&space, 3, home), "uniq-d");
+
+        let dup_space = SharedSpace {
+            id: "s2".into(),
+            name: String::new(),
+            folder: "/work/demo-app".into(),
+            tabs: vec![
+                make_single_terminal_tab("tab5", "", "t5"),
+                make_single_terminal_tab("tab6", "", "t6"),
+            ],
+            ..SharedSpace::default()
+        };
+        assert_eq!(
+            world.tab_display_name_with_home(&dup_space, 0, home),
+            "dup-c"
+        );
+        assert_eq!(
+            world.tab_display_name_with_home(&dup_space, 1, home),
+            "dup-d"
         );
     }
 
