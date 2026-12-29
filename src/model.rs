@@ -1429,19 +1429,25 @@ impl World {
             {
                 // Two tabs reporting the same session title (templates, resumed
                 // sessions) would be indistinguishable, so fall through to the
-                // directory / short-label logic below instead.
+                // directory / short-label logic below instead. Only siblings that
+                // would actually render the title count: skip manually named tabs
+                // and explicitly named terminals (they show their name instead),
+                // and require the sibling to be an agent.
                 let duplicate = space.tabs.iter().enumerate().any(|(other_idx, other_tab)| {
                     other_idx != tab_idx
+                        && other_tab.name.is_empty()
                         && self
                             .active_terminal_for_tab_ref(other_tab)
                             .and_then(|other_addr| self.terminals.get(other_addr))
                             .is_some_and(|other| {
-                                other
-                                    .status_title
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    == Some(status_title)
+                                other.is_agent()
+                                    && other.name.as_deref().is_none_or(str::is_empty)
+                                    && other
+                                        .status_title
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        == Some(status_title)
                             })
                 });
                 if !duplicate {
@@ -2964,6 +2970,92 @@ mod tests {
         assert_eq!(
             world.tab_display_name_with_home(&space, 0, home),
             "other-repo"
+        );
+    }
+
+    #[test]
+    fn smart_tab_display_name_duplicate_check_ignores_siblings_that_do_not_render_the_title() {
+        let mut world = World::default();
+        let make_agent = |addr: &str, fg_cwd: &str| TerminalInfo {
+            address: addr.to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some(fg_cwd.to_string()),
+            fg_name: Some("agy".to_string()),
+            status_app: Some("antigravity".to_string()),
+            status_title: Some("Shared Title".to_string()),
+            ..TerminalInfo::default()
+        };
+
+        // The only tab that would actually render "Shared Title"
+        world
+            .terminals
+            .insert("t1".into(), make_agent("t1", "/work/uniq-a"));
+        // Same title, but the tab is manually renamed, so it never shows the title
+        world
+            .terminals
+            .insert("t2".into(), make_agent("t2", "/work/uniq-b"));
+        // Same title, but the terminal has an explicit name, so it never shows the title
+        let mut t3 = make_agent("t3", "/work/uniq-c");
+        t3.name = Some("named".to_string());
+        world.terminals.insert("t3".into(), t3);
+        // Stale `status_title` on a plain shell: not an agent, never renders a title
+        let t4 = TerminalInfo {
+            address: "t4".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some("/work/uniq-d".to_string()),
+            fg_name: Some("zsh".to_string()),
+            status_title: Some("Shared Title".to_string()),
+            ..TerminalInfo::default()
+        };
+        world.terminals.insert("t4".into(), t4);
+        // A genuine duplicate pair in another Space: both agent, both unnamed
+        world
+            .terminals
+            .insert("t5".into(), make_agent("t5", "/work/dup-c"));
+        world
+            .terminals
+            .insert("t6".into(), make_agent("t6", "/work/dup-d"));
+
+        let space = SharedSpace {
+            id: "s1".into(),
+            name: String::new(),
+            folder: "/work/demo-app".into(),
+            tabs: vec![
+                make_single_terminal_tab("tab1", "", "t1"),
+                make_single_terminal_tab("tab2", "manual", "t2"),
+                make_single_terminal_tab("tab3", "", "t3"),
+                make_single_terminal_tab("tab4", "", "t4"),
+            ],
+            ..SharedSpace::default()
+        };
+        let home = Some("/home/demo");
+
+        // None of the siblings renders the title, so this tab keeps it
+        assert_eq!(
+            world.tab_display_name_with_home(&space, 0, home),
+            "Shared Title"
+        );
+        assert_eq!(world.tab_display_name_with_home(&space, 1, home), "manual");
+        assert_eq!(world.tab_display_name_with_home(&space, 2, home), "named");
+        assert_eq!(world.tab_display_name_with_home(&space, 3, home), "uniq-d");
+
+        let dup_space = SharedSpace {
+            id: "s2".into(),
+            name: String::new(),
+            folder: "/work/demo-app".into(),
+            tabs: vec![
+                make_single_terminal_tab("tab5", "", "t5"),
+                make_single_terminal_tab("tab6", "", "t6"),
+            ],
+            ..SharedSpace::default()
+        };
+        assert_eq!(
+            world.tab_display_name_with_home(&dup_space, 0, home),
+            "dup-c"
+        );
+        assert_eq!(
+            world.tab_display_name_with_home(&dup_space, 1, home),
+            "dup-d"
         );
     }
 
