@@ -1410,8 +1410,15 @@ impl World {
         let Some(info) = self.terminals.get(addr) else {
             return (tab_idx + 1).to_string();
         };
+        // An explicit terminal name (set via a `renamed` event) still wins,
+        // ahead of the agent session title below, as it did before.
+        if let Some(name) = info.name.as_deref().filter(|n| !n.is_empty()) {
+            return name.to_string();
+        }
         // Agent session titles beat the directory short name and the program-name
-        // fallback: `status.title` (OSC 7501) first, then the terminal `title`.
+        // fallback, via `status.title` (OSC 7501) only. The terminal's raw OSC
+        // `title` is deliberately not used: it often just echoes the binary name
+        // (`agy`) or a path, which is exactly the label this change avoids.
         // Non-agent shells keep the old behaviour even when they carry an OSC title.
         if info.is_agent() {
             if let Some(status_title) = info
@@ -1420,11 +1427,26 @@ impl World {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                return status_title.to_string();
-            }
-            let title = info.title.trim();
-            if !title.is_empty() {
-                return title.to_string();
+                // Two tabs reporting the same session title (templates, resumed
+                // sessions) would be indistinguishable, so fall through to the
+                // directory / short-label logic below instead.
+                let duplicate = space.tabs.iter().enumerate().any(|(other_idx, other_tab)| {
+                    other_idx != tab_idx
+                        && self
+                            .active_terminal_for_tab_ref(other_tab)
+                            .and_then(|other_addr| self.terminals.get(other_addr))
+                            .is_some_and(|other| {
+                                other
+                                    .status_title
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    == Some(status_title)
+                            })
+                });
+                if !duplicate {
+                    return status_title.to_string();
+                }
             }
         }
         let space_ref = self.space_reference_cwd(space);
@@ -2792,7 +2814,7 @@ mod tests {
             cwd: "/work/demo-app".to_string(),
             fg_name: Some("agy".to_string()),
             status_app: Some("antigravity".to_string()),
-            status_title: Some("Session One".to_string()),
+            status_title: Some("Session Two".to_string()),
             ..TerminalInfo::default()
         };
         let t3 = TerminalInfo {
@@ -2800,7 +2822,8 @@ mod tests {
             cwd: "/work/demo-app".to_string(),
             fg_cwd: Some("/work/backend".to_string()),
             fg_name: Some("codex".to_string()),
-            title: "Refactor session".to_string(),
+            // Raw OSC window title echoing the binary name: must not be shown.
+            title: "codex".to_string(),
             ..TerminalInfo::default()
         };
         let t4 = TerminalInfo {
@@ -2832,11 +2855,48 @@ mod tests {
             fg_cwd: Some("/work/beta".to_string()),
             fg_name: Some("agy".to_string()),
             status_title: Some("   ".to_string()),
-            title: "Trimmed title".to_string(),
+            // Raw OSC window title echoing the binary name: must not be shown.
+            title: "agy".to_string(),
+            ..TerminalInfo::default()
+        };
+        let t8 = TerminalInfo {
+            address: "t8".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some("/work/gamma".to_string()),
+            fg_name: Some("agy".to_string()),
+            status_app: Some("antigravity".to_string()),
+            status_title: Some("Named session".to_string()),
+            name: Some("build".to_string()),
+            ..TerminalInfo::default()
+        };
+        let t9 = TerminalInfo {
+            address: "t9".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some("/work/dup-a".to_string()),
+            fg_name: Some("agy".to_string()),
+            status_app: Some("antigravity".to_string()),
+            status_title: Some("Session One".to_string()),
+            ..TerminalInfo::default()
+        };
+        let t10 = TerminalInfo {
+            address: "t10".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_cwd: Some("/work/dup-b".to_string()),
+            fg_name: Some("agy".to_string()),
+            status_app: Some("antigravity".to_string()),
+            status_title: Some("Session One".to_string()),
+            ..TerminalInfo::default()
+        };
+        let t11 = TerminalInfo {
+            address: "t11".to_string(),
+            cwd: "/work/demo-app".to_string(),
+            fg_name: Some("agy".to_string()),
+            status_app: Some("antigravity".to_string()),
+            status_title: Some("Session One".to_string()),
             ..TerminalInfo::default()
         };
 
-        for info in [&t1, &t2, &t3, &t4, &t5, &t6, &t7] {
+        for info in [&t1, &t2, &t3, &t4, &t5, &t6, &t7, &t8, &t9, &t10, &t11] {
             world.terminals.insert(info.address.clone(), info.clone());
         }
 
@@ -2852,6 +2912,9 @@ mod tests {
                 make_single_terminal_tab("tab5", "", "t5"),
                 make_single_terminal_tab("tab6", "my-tab", "t6"),
                 make_single_terminal_tab("tab7", "", "t7"),
+                make_single_terminal_tab("tab8", "", "t8"),
+                make_single_terminal_tab("tab9", "", "t9"),
+                make_single_terminal_tab("tab10", "", "t10"),
             ],
             ..SharedSpace::default()
         };
@@ -2865,23 +2928,35 @@ mod tests {
         // `status.title` beats the Space-folder program name
         assert_eq!(
             world.tab_display_name_with_home(&space, 1, home),
-            "Session One"
+            "Session Two"
         );
-        // Terminal `title` is the fallback when `status.title` is absent
-        assert_eq!(
-            world.tab_display_name_with_home(&space, 2, home),
-            "Refactor session"
-        );
+        // Agent without `status.title` ignores a program-name OSC `title`
+        assert_eq!(world.tab_display_name_with_home(&space, 2, home), "backend");
         // Plain shell keeps the directory short name, not its OSC title
         assert_eq!(world.tab_display_name_with_home(&space, 3, home), "docs");
         // Agent without any session title keeps the old directory behaviour
         assert_eq!(world.tab_display_name_with_home(&space, 4, home), "alpha");
         // Manual tab rename always wins
         assert_eq!(world.tab_display_name_with_home(&space, 5, home), "my-tab");
-        // Whitespace-only `status.title` falls through to `title`
+        // Whitespace-only `status.title` falls through; OSC `title` still ignored
+        assert_eq!(world.tab_display_name_with_home(&space, 6, home), "beta");
+        // Explicit terminal name beats the session title
+        assert_eq!(world.tab_display_name_with_home(&space, 7, home), "build");
+        // Duplicate session titles in one Space fall back to directory names
+        assert_eq!(world.tab_display_name_with_home(&space, 8, home), "dup-a");
+        assert_eq!(world.tab_display_name_with_home(&space, 9, home), "dup-b");
+
+        // The same session title in a different Space is not a duplicate
+        let other_space = SharedSpace {
+            id: "s2".into(),
+            name: String::new(),
+            folder: "/work/demo-app".into(),
+            tabs: vec![make_single_terminal_tab("tab11", "", "t11")],
+            ..SharedSpace::default()
+        };
         assert_eq!(
-            world.tab_display_name_with_home(&space, 6, home),
-            "Trimmed title"
+            world.tab_display_name_with_home(&other_space, 0, home),
+            "Session One"
         );
 
         // Clearing the status title falls back to the directory short name
